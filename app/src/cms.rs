@@ -528,6 +528,33 @@ false,
 ),
 }
 }
+// 菜单：page 必须指向本插件已贡献且校验通过的页面
+let valid_pages: std::collections::HashSet<String> = manifest.contributes.pages.iter()
+.filter(|pg| schema_ui::validate(pg, &{
+let mut tools = tool_infos(&kernel);
+for t in &manifest.contributes.tools {
+tools.insert(t.name.clone(), schema_ui::ToolInfo { risk: t.risk.clone() });
+}
+tools
+}).is_ok())
+.filter_map(|pg| pg["id"].as_str().map(|s| s.to_string())).collect();
+for menu in &manifest.contributes.menus {
+if valid_pages.contains(&menu.page) {
+ctx.register_menu(menu.clone());
+} else {
+kernel.audit("kernel", "menu.reject",
+&format!("{}/{} 页面 {} 不存在或未通过校验", manifest.id, menu.id, menu.page), false);
+}
+}
+// 路由：tool 必须是本插件自己的工具（不能借路由调用别人/核心工具）
+for route in &manifest.contributes.routes {
+if manifest.contributes.tools.iter().any(|t| t.name == route.tool) {
+ctx.register_route(route.clone());
+} else {
+kernel.audit("kernel", "route.reject",
+&format!("{}/{} 工具 {} 不是本插件工具", manifest.id, route.path, route.tool), false);
+}
+}
 let sandbox = sandbox.clone();
 ctx.effect("sandbox-process", move || sandbox.kill_blocking());
 Ok(())

@@ -94,11 +94,33 @@ pub fn validate_package(
             });
         }
     }
-    for page in manifest["contributes"]["pages"].as_array().cloned().unwrap_or_default() {
-        if let Err(errs) = cms_kernel::schema_ui::validate(&page, &infos) {
+    let pages = manifest["contributes"]["pages"].as_array().cloned().unwrap_or_default();
+    for page in &pages {
+        if let Err(errs) = cms_kernel::schema_ui::validate(page, &infos) {
             for e in errs {
                 issues.push(format!("页面 Schema: {e}"));
             }
+        }
+    }
+    // 菜单必须指向本插件页面；路由必须指向本插件工具
+    let page_ids: Vec<&str> = pages.iter().filter_map(|p| p["id"].as_str()).collect();
+    for menu in manifest["contributes"]["menus"].as_array().cloned().unwrap_or_default() {
+        match menu["page"].as_str() {
+            Some(page) if page_ids.contains(&page) => {}
+            _ => issues.push(format!("菜单 {} 指向不存在的页面", menu["id"].as_str().unwrap_or("?"))),
+        }
+        if menu["label"].as_str().unwrap_or("").is_empty() {
+            issues.push("菜单缺少 label".to_string());
+        }
+    }
+    let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    for route in manifest["contributes"]["routes"].as_array().cloned().unwrap_or_default() {
+        match route["tool"].as_str() {
+            Some(tool) if tool_names.contains(&tool) => {}
+            _ => issues.push(format!("路由 {} 指向非本插件工具", route["path"].as_str().unwrap_or("?"))),
+        }
+        if !route["path"].as_str().unwrap_or("").starts_with('/') {
+            issues.push("路由 path 必须以 / 开头".to_string());
         }
     }
     issues
@@ -111,7 +133,9 @@ pub fn llm_system_prompt(existing_tools: &[String]) -> String {
 manifest 字段：id（小写命名空间，如 ai.inventory-alert）、name、version:\"1.0.0\"、\
 description、permissions（只能从 content:read/content:write/content:publish/ai:generate/inquiry:read/inquiry:write/settings:write 选，尽量少）、\
 requires:[\"ctx.content\",\"ctx.tools\"]、contributes:{{tools:[{{name:\"plugin.xxx.yyy\",risk:\"read|write\",cap:\"对应能力\",description}}],\
-hooks:[{{event:\"entry.beforePublish\",name:\"beforePublish\"}}]（可选）、pages:[Schema 页面]（可选）}}。\n\
+hooks:[{{event:\"entry.beforePublish\",name:\"beforePublish\"}}]（可选）、pages:[Schema 页面]（可选）、\
+menus:[{{id:\"home\",label:\"菜单名\",icon:\"puzzle|rss|gauge|inbox|chart\",section:\"内容\",order:60,page:\"page-id\"}}]（可选，后台一级菜单）、\
+routes:[{{path:\"/feed.xml\",tool:\"plugin.xxx.yyy\",method:\"GET\",public:true}}]（可选，公开路由 /p/插件id/feed.xml，工具返回 {{contentType,body}} 原文输出）}}。\n\
 code 运行在沙箱，只能用 ctx：ctx.content.list({{type}})/get({{id}})/create/update、\
 ctx.kv.get(key)/set(key,value)（插件私有存储）、ctx.ai.generate({{prompt}})、\
 ctx.tools.call(name,params)、ctx.log(msg)。禁止 require/process/fetch/eval/globalThis。\n\

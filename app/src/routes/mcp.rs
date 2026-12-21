@@ -6,6 +6,9 @@ use crate::http::handlers::cms;
 /// 各平面自带 Bearer 鉴权（会话 token / API key / MCP token）。
 pub fn routes(route: &mut Router) {
     route.post("/mcp", cms::mcp);
+    // 插件路由（contributes.routes）：/p/{pluginId}/{path}
+    route.get("/p/{*path}", cms::plugin_route);
+    route.post("/p/{*path}", cms::plugin_route);
     for prefix in ["/admin-api/v1", "/agent/v1", "/delivery/v1"] {
         route.get(&format!("{prefix}/{{*path}}"), cms::plane);
         route.post(&format!("{prefix}/{{*path}}"), cms::plane);

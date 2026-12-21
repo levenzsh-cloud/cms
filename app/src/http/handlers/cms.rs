@@ -176,3 +176,57 @@ pub async fn plane(request: Request) -> Response {
         None => (status, Json(resp.body)).into_response(),
     }
 }
+
+/// 插件路由：/p/{pluginId}/{path} → 插件工具（WordPress register_rest_route 等价物）。
+/// public 路由免登录，但仍走 插件能力 ∩ 工具能力；非 public 需 Bearer <redacted>。
+/// 工具返回 {contentType, body} 时按原文输出（如 RSS XML），否则 JSON。
+pub async fn plugin_route(request: Request) -> Response {
+    let method = format!("{:?}", request.method()).to_uppercase();
+    let path = request.path().to_string();
+    let key = path.trim_start_matches("/p/").trim_start_matches("p/").to_string();
+    let cms = cms();
+    let Some((owner, route, plugin_perms)) = cms.kernel.route(&key) else {
+        return (StatusCode::NOT_FOUND, "插件路由不存在").into_response();
+    };
+    if route.method.to_uppercase() != method {
+        return (StatusCode::METHOD_NOT_ALLOWED, "方法不允许").into_response();
+    }
+    let tool_cap = cms.kernel.dump_composition()["tools"].as_array()
+        .and_then(|tools| tools.iter().find(|t| t["name"] == route.tool))
+        .and_then(|t| t["cap"].as_str().map(|s| s.to_string()))
+        .unwrap_or_default();
+    let actor = if route.public {
+        Actor {
+            label: format!("public-route:{owner}"),
+            role: "viewer".to_string(),
+            user_caps: vec![tool_cap],
+            plugin_caps: Some(plugin_perms),
+        }
+    } else {
+        let token = request.bearer_token().unwrap_or("").to_string();
+        let auth = crate::full::authenticate(&cms, &token);
+        if auth.user.is_none() && auth.api_key.is_none() {
+            return (StatusCode::UNAUTHORIZED, "需要登录").into_response();
+        }
+        let mut actor = Actor::user(&auth.role);
+        actor.user_caps = auth.caps.clone();
+        actor.plugin_caps = Some(plugin_perms);
+        actor
+    };
+    let body: Value = request.json().unwrap_or_else(|_| json!({}));
+    let mut params = if body.is_object() { body } else { json!({}) };
+    params["path"] = json!(key);
+    params["method"] = json!(method);
+    match cms.kernel.call_tool(&route.tool, params, &actor).await {
+        Ok(result) => {
+            if let (Some(ct), Some(body)) = (result["contentType"].as_str(), result["body"].as_str()) {
+                (StatusCode::OK, body.to_string())
+                    .into_response()
+                    .with_header("content-type", ct)
+            } else {
+                Json(result).into_response()
+            }
+        }
+        Err(e) => (StatusCode::FORBIDDEN, e).into_response(),
+    }
+}

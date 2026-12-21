@@ -104,7 +104,47 @@ pub struct Contributes {
     pub tools: Vec<ToolContrib>,
     #[serde(default)]
     pub pages: Vec<Json>,
+    /// 后台一级菜单（WordPress add_menu_page 等价物）
+    #[serde(default)]
+    pub menus: Vec<MenuContrib>,
+    /// 公开/受保护路由（挂载在 /p/{pluginId}/ 下，转发到插件工具）
+    #[serde(default)]
+    pub routes: Vec<RouteContrib>,
 }
+
+/// 后台菜单贡献：label/icon/section/order 决定侧边栏呈现，page 指向 contributes.pages 的 id。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MenuContrib {
+    pub id: String,
+    pub label: String,
+    #[serde(default = "default_menu_icon")]
+    pub icon: String,
+    #[serde(default = "default_menu_section")]
+    pub section: String,
+    #[serde(default = "default_menu_order")]
+    pub order: i64,
+    pub page: String,
+    /// 可见所需能力（空 = 所有登录用户）
+    #[serde(default)]
+    pub cap: Option<String>,
+}
+fn default_menu_icon() -> String { "puzzle".to_string() }
+fn default_menu_section() -> String { "插件".to_string() }
+fn default_menu_order() -> i64 { 50 }
+
+/// 路由贡献：path 形如 "/feed.xml"，实际地址 /p/{pluginId}/feed.xml，
+/// 请求转发给本插件的 tool；tool 返回 {contentType, body} 则按原文输出，否则 JSON。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RouteContrib {
+    pub path: String,
+    pub tool: String,
+    #[serde(default = "default_route_method")]
+    pub method: String,
+    /// true = 免登录公开（仍受插件能力 ∩ 工具能力约束）
+    #[serde(default)]
+    pub public: bool,
+}
+fn default_route_method() -> String { "GET".to_string() }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HookContrib {
@@ -167,6 +207,8 @@ struct State {
     events: HashMap<String, EventDef>,
     tools: HashMap<String, Arc<ToolDef>>,
     pages: HashMap<String, (String, Json)>, // "plugin/page" -> (plugin, schema)
+    menus: HashMap<String, (String, MenuContrib)>, // "plugin/menu" -> (owner, menu)
+    routes: HashMap<String, (String, RouteContrib)>, // "plugin/path" -> (owner, route)
     audit: Vec<Json>,
 }
 
@@ -181,6 +223,8 @@ pub struct PluginCtx {
     services: Vec<String>,
     tools: Vec<(String, Arc<ToolDef>)>,
     pages: Vec<(String, Json)>,
+    menus: Vec<(String, MenuContrib)>,
+    routes: Vec<(String, RouteContrib)>,
     listeners: Vec<(String, EventListener)>,
     event_defs: Vec<(String, String)>,
     kernel: Arc<Kernel>,
@@ -214,6 +258,13 @@ impl PluginCtx {
     pub fn register_page(&mut self, schema: Json) {
         let page_id = schema["id"].as_str().unwrap_or("page").to_string();
         self.pages.push((format!("{}/{page_id}", self.plugin_id), schema));
+    }
+    pub fn register_menu(&mut self, menu: MenuContrib) {
+        self.menus.push((format!("{}/{}", self.plugin_id, menu.id), menu));
+    }
+    pub fn register_route(&mut self, route: RouteContrib) {
+        let path = route.path.trim_start_matches('/').to_string();
+        self.routes.push((format!("{}/{path}", self.plugin_id), route));
     }
     pub fn effect(&mut self, label: &str, dispose: impl FnOnce() + Send + 'static) {
         self.effects.push(Effect {
@@ -311,6 +362,8 @@ impl Kernel {
             services: Vec::new(),
             tools: Vec::new(),
             pages: Vec::new(),
+            menus: Vec::new(),
+            routes: Vec::new(),
             listeners: Vec::new(),
             event_defs: Vec::new(),
             kernel: self.clone(),
@@ -345,6 +398,20 @@ impl Kernel {
                         dispose: Box::new(|| {}),
                     });
                     st.pages.insert(key, (id.to_string(), schema));
+                }
+                for (key, menu) in ctx.menus {
+                    effects.push(Effect {
+                        label: format!("menu:{key}"),
+                        dispose: Box::new(|| {}),
+                    });
+                    st.menus.insert(key, (id.to_string(), menu));
+                }
+                for (key, route) in ctx.routes {
+                    effects.push(Effect {
+                        label: format!("route:{key}"),
+                        dispose: Box::new(|| {}),
+                    });
+                    st.routes.insert(key, (id.to_string(), route));
                 }
                 for (event, listener) in ctx.listeners {
                     effects.push(Effect {
@@ -411,6 +478,8 @@ impl Kernel {
             st.services.retain(|_, provider| provider != id);
             st.tools.retain(|_, t| t.owner != id);
             st.pages.retain(|_, (owner, _)| owner != id);
+            st.menus.retain(|_, (owner, _)| owner != id);
+            st.routes.retain(|_, (owner, _)| owner != id);
             for ev in st.events.values_mut() {
                 ev.listeners.retain(|(owner, _)| owner != id);
             }
@@ -585,6 +654,28 @@ impl Kernel {
             .get(key)
             .map(|(_, s)| s.clone())
     }
+    /// 全部插件菜单（按 section/order/label 排序），供后台侧边栏合并。
+    pub fn menus(&self) -> Vec<Json> {
+        let st = self.state.lock().unwrap();
+        let mut items: Vec<Json> = st.menus.iter().map(|(key, (owner, m))| json!({
+            "key": key, "plugin": owner, "id": m.id, "label": m.label, "icon": m.icon,
+            "section": m.section, "order": m.order, "page": format!("{owner}/{}", m.page),
+            "cap": m.cap,
+        })).collect();
+        items.sort_by(|a, b| {
+            (a["section"].as_str(), a["order"].as_i64(), a["label"].as_str())
+                .cmp(&(b["section"].as_str(), b["order"].as_i64(), b["label"].as_str()))
+        });
+        items
+    }
+    /// 路由查找：key = "{pluginId}/{path}"，返回 (owner, route, 插件权限)
+    pub fn route(&self, key: &str) -> Option<(String, RouteContrib, Vec<String>)> {
+        let st = self.state.lock().unwrap();
+        let (owner, route) = st.routes.get(key)?;
+        let perms = st.fibers.get(owner)
+            .map(|f| f.manifest.permissions.clone()).unwrap_or_default();
+        Some((owner.clone(), route.clone(), perms))
+    }
     pub fn event_mode(&self, name: &str) -> Option<String> {
         self.state
             .lock()
@@ -592,6 +683,19 @@ impl Kernel {
             .events
             .get(name)
             .map(|e| e.mode.clone())
+    }
+
+    fn menus_locked(&self, st: &State) -> Vec<Json> {
+        let mut items: Vec<Json> = st.menus.iter().map(|(key, (owner, m))| json!({
+            "key": key, "plugin": owner, "id": m.id, "label": m.label, "icon": m.icon,
+            "section": m.section, "order": m.order, "page": format!("{owner}/{}", m.page),
+            "cap": m.cap,
+        })).collect();
+        items.sort_by(|a, b| {
+            (a["section"].as_str(), a["order"].as_i64(), a["label"].as_str())
+                .cmp(&(b["section"].as_str(), b["order"].as_i64(), b["label"].as_str()))
+        });
+        items
     }
 
     /// 组装树导出（等价 dsh --dump-config）
@@ -610,6 +714,11 @@ impl Kernel {
                 "name": name, "risk": t.risk, "cap": t.cap, "owner": t.owner,
             })).collect::<Vec<_>>(),
             "pages": st.pages.keys().collect::<Vec<_>>(),
+            "menus": self.menus_locked(&st),
+            "routes": st.routes.iter().map(|(key, (owner, r))| json!({
+                "key": key, "plugin": owner, "path": format!("/p/{key}"),
+                "method": r.method, "tool": r.tool, "public": r.public,
+            })).collect::<Vec<_>>(),
             "events": st.events.iter().map(|(name, e)| json!({
                 "name": name, "mode": e.mode,
                 "listeners": e.listeners.iter().map(|(o, _)| o.clone()).collect::<Vec<_>>(),
@@ -680,6 +789,34 @@ mod tests {
 
         kernel.enable_plugin("provider");
         assert_eq!(kernel.fiber_state("consumer"), FiberState::Active);
+    }
+
+    #[tokio::test]
+    async fn menu_and_route_contributions_are_reversible() {
+        let kernel = Kernel::new();
+        kernel.register_plugin(
+            manifest("acme.rss", &[], &[]),
+            "sandbox",
+            Arc::new(|ctx: &mut PluginCtx| {
+                ctx.register_page(json!({"id": "home", "title": "RSS"}));
+                ctx.register_menu(MenuContrib {
+                    id: "rss".into(), label: "RSS 订阅".into(), icon: "rss".into(),
+                    section: "内容".into(), order: 60, page: "home".into(), cap: None,
+                });
+                ctx.register_route(RouteContrib {
+                    path: "/feed.xml".into(), tool: "plugin.rss.feed".into(),
+                    method: "GET".into(), public: true,
+                });
+                Ok(())
+            }),
+        );
+        let menus = kernel.menus();
+        assert_eq!(menus.len(), 1);
+        assert_eq!(menus[0]["page"], "acme.rss/home");
+        assert!(kernel.route("acme.rss/feed.xml").is_some());
+        kernel.disable_plugin("acme.rss");
+        assert!(kernel.menus().is_empty());
+        assert!(kernel.route("acme.rss/feed.xml").is_none());
     }
 
     #[tokio::test]

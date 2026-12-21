@@ -5,8 +5,9 @@ import {
     notifyToast, primaryCls,
 } from '../components/kit';
 import {
-    Activity, Blocks, Bot, FileText, Gauge, Globe, Image as ImageIcon, KeyRound,
-    Layers, LogOut, Moon, Puzzle, Search, Settings as SettingsIcon, Sparkles, Sun, UserRound, Users,
+    Activity, BarChart3, Bell, Blocks, Bot, Calendar, FileText, Gauge, Globe, Image as ImageIcon,
+    Inbox, KeyRound, Layers, LogOut, Mail, MessageSquare, Moon, Puzzle, Rss, Search,
+    Settings as SettingsIcon, ShoppingCart, Sparkles, Sun, UserRound, Users,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
@@ -99,10 +100,12 @@ function SchemaNode({ node, scope, role, refresh, notify }: Json) {
         case 'card': return <div className={card}>{node.title && <h3 className="mb-2 font-semibold">{node.title}</h3>}{kids}</div>;
         case 'text': return <p className={node.variant === 'muted' ? 'text-sm text-muted-foreground' : ''}>{String(resolve(node.text ?? node.value, scope) ?? '')}</p>;
         case 'divider': return <hr className="border-border " />;
-        case 'alert': return <div className="rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-950">{String(resolve(node.text, scope) ?? '')}</div>;
-        case 'stat-row': return <div className="flex gap-6">{(node.items || []).map((it: Json, i: number) => (
-            <div key={i}><div className="text-[26px] font-semibold tracking-tight">{String(resolve(it.value, scope) ?? '—')}</div>
-            <div className="text-xs text-muted-foreground">{it.label}</div></div>))}</div>;
+        case 'alert': return <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200">{String(resolve(node.text ?? node.value, scope) ?? '')}</div>;
+        case 'stat-row': return <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">{(node.items || []).map((it: Json, i: number) => (
+            <div key={i} className="rounded-xl border bg-card p-4 shadow-sm">
+                <div className="text-sm font-medium text-muted-foreground">{it.label}</div>
+                <div className="mt-1 truncate text-2xl font-semibold tracking-tight">{String(resolve(it.value, scope) ?? '—')}</div>
+            </div>))}</div>;
         case 'progress': {
             const v = Number(resolve(node.value, scope) ?? 0);
             return <div><div className="mb-1 flex justify-between text-xs"><span>{node.label}</span><span>{v}%</span></div>
@@ -166,6 +169,35 @@ function SchemaPage({ schema, role, notify }: Json) {
     useEffect(() => { load(); }, [load]);
     if (!schema) return null;
     return <SchemaNode node={schema.layout || schema.root || schema} scope={{ data }} role={role} refresh={load} notify={notify} />;
+}
+
+/* 插件菜单图标：manifest 里写名字，宿主映射到 lucide（未知名字回退 Puzzle） */
+const pluginIcons: Json = {
+    rss: Rss, gauge: Gauge, inbox: Inbox, puzzle: Puzzle, chart: BarChart3,
+    bell: Bell, calendar: Calendar, mail: Mail, message: MessageSquare,
+    cart: ShoppingCart, globe: Globe, sparkles: Sparkles, settings: SettingsIcon,
+};
+
+/* 插件独立页面：按 page key 拉 Schema 渲染（与插件页内预览同一渲染器） */
+function PluginPage({ pageKey, title, role, notify }: Json) {
+    const [schema, setSchema] = useState<Json>(null);
+    const [error, setError] = useState('');
+    useEffect(() => {
+        setSchema(null); setError('');
+        fetch(`/api/page-schema?key=${encodeURIComponent(pageKey)}`)
+            .then((r) => r.json())
+            .then((d) => { if (d && d.ok === false) setError(d.error); else setSchema(d); })
+            .catch((e) => setError(e.message));
+    }, [pageKey]);
+    return <div className="space-y-6">
+        <div>
+            <h1 className="text-[26px] font-semibold tracking-tight">{schema?.title || title}</h1>
+            <p className="mt-1 text-sm text-muted-foreground">插件页面 · {pageKey}</p>
+        </div>
+        {error && <div className="rounded-xl border border-destructive/40 bg-destructive/5 p-4 text-sm text-destructive">{error}</div>}
+        {schema ? <SchemaPage schema={schema} role={role} notify={notify} />
+            : !error && <div className="text-sm text-muted-foreground">加载插件页面…</div>}
+    </div>;
 }
 
 /* ---------- 动态字段编辑器（19 种字段类型） ---------- */
@@ -1614,7 +1646,7 @@ export default function Admin(props: Json) {
                 .catch(() => setChecked(true));
         } else setChecked(true);
     }, []);
-    useEffect(() => { if (user) reloadSchema(); }, [user, reloadSchema]);
+    useEffect(() => { if (user) { reloadSchema(); refreshComposition().catch(() => {}); } }, [user, reloadSchema]);
     useEffect(() => {
         const onKey = (e: KeyboardEvent) => {
             if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -1652,7 +1684,21 @@ export default function Admin(props: Json) {
                 { view: 'account', label: '账号', icon: UserRound }] },
         ];
     }, [schema]);
-    const nav = navSections.flatMap((sec) => sec.items);
+    // 插件一级菜单（contributes.menus）：按 section 合并进侧边栏，order 排序
+    const mergedSections = useMemo(() => {
+        const sections = navSections.map((sec) => ({ label: sec.label, items: [...sec.items] }));
+        for (const m of composition?.menus || []) {
+            const item = {
+                view: `plugin:${m.page}`, label: m.label,
+                icon: pluginIcons[m.icon] || Puzzle, order: m.order ?? 50,
+            };
+            const sec = sections.find((x) => x.label === (m.section || '插件'));
+            if (sec) sec.items.push(item as Json);
+            else sections.push({ label: m.section || '插件', items: [item as Json] });
+        }
+        return sections;
+    }, [navSections, composition]);
+    const nav = mergedSections.flatMap((sec) => sec.items);
 
     if (!checked) return <div className="p-8 text-muted-foreground">加载中…</div>;
     if (!user) return <>
@@ -1661,6 +1707,11 @@ export default function Admin(props: Json) {
     </>;
 
     const renderView = () => {
+        if (view.startsWith('plugin:')) {
+            const pageKey = view.slice(7);
+            const menu = (composition?.menus || []).find((m: Json) => m.page === pageKey);
+            return <PluginPage pageKey={pageKey} title={menu?.label || '插件'} role={role} notify={notify} />;
+        }
         if (view === 'dashboard') return <Dashboard schema={schema} go={setView} notify={notify} />;
         if (view.startsWith('content:')) {
             const pt = schema?.postTypes?.find((p: Json) => p.slug === view.slice(8));
@@ -1711,7 +1762,7 @@ export default function Admin(props: Json) {
                     </button>
                 </div>
                 <nav className="flex-1 overflow-y-auto px-3 pb-4">
-                    {navSections.map((sec) => (
+                    {mergedSections.map((sec) => (
                         <div key={sec.label} className="mt-4 first:mt-2">
                             <div className="px-2 pb-1.5 text-[11px] font-medium tracking-wider text-muted-foreground/80 uppercase">{sec.label}</div>
                             <div className="space-y-0.5">

@@ -16,7 +16,7 @@ crates/plugin-host/  Lumen 插件沙箱进程（IPC JSON 行协议，超时 kill
 app/                 Laravel Rust 应用：完整 CMS 引擎（src/full.rs 三平面）、
                      第一方 bundle、React 后台、MCP Server
 templates/           模板包：blog / docs / foreign-trade（manifest+schema+seed）
-plugins/             沙箱插件：seo-audit / inquiry / evil-test（恶意样本）
+plugins/             沙箱插件：rss / seo-audit / inquiry / evil-test（恶意样本）
 examples/            示例插件（multilingual-check，默认不启用）
 reference/           MVP-0 Node 协议参考实现（历史）
 ```
@@ -26,7 +26,12 @@ reference/           MVP-0 Node 协议参考实现（历史）
 - 功能没有特权核心：内容、AI、MCP、后台都是插件 bundle，与第三方同契约。
 - 信任有特权核心：能力复检、沙箱 supervisor、审计在微内核，不可替换。
 - 有效权限 = 插件批准能力 ∩ 用户权限，每次调用逐项复检。
-- 一切注册是可逆 effect：禁用插件后钩子 / Tool / 页面零残留。
+- 一切注册是可逆 effect：禁用插件后钩子 / Tool / 页面 / 菜单 / 路由零残留。
+- 插件可像 WordPress 一样贡献后台一级菜单与独立页面（`contributes.menus` +
+  `contributes.pages`，声明 label/icon/section/order），也可注册公开路由
+  （`contributes.routes`，挂在 `/p/{插件id}/` 下转发到自己的工具，
+  工具返回 `{contentType, body}` 原文输出）。示例见 `plugins/rss/`：
+  侧边栏「RSS 订阅」菜单 + 独立页面 + 公开订阅源 `/p/acme.rss/feed.xml`。
 - 插件 JS 在 Lumen 沙箱进程运行，看不到 fs / net / process / require，
   唯一出口是 ctx 能力代理；死循环由 supervisor 超时 kill 并自动恢复。
 - 一份 Tool Registry，四个出口：后台 / Agent / MCP / 插件 SDK。

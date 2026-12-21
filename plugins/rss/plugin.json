@@ -1,0 +1,53 @@
+{
+  "id": "acme.rss",
+  "name": "RSS 订阅",
+  "description": "为已发布文章生成 RSS 2.0 订阅源，带独立后台菜单与页面",
+  "version": "1.0.0",
+  "entry": "index.js",
+  "provides": [],
+  "requires": ["ctx.content", "ctx.tools"],
+  "permissions": ["content:read"],
+  "contributes": {
+    "tools": [
+      { "name": "plugin.rss.summary", "risk": "read", "cap": "content:read", "description": "RSS 订阅源概览" },
+      { "name": "plugin.rss.items", "risk": "read", "cap": "content:read", "description": "RSS 最近条目" },
+      { "name": "plugin.rss.feed", "risk": "read", "cap": "content:read", "description": "生成 RSS 2.0 XML" }
+    ],
+    "menus": [
+      { "id": "rss", "label": "RSS 订阅", "icon": "rss", "section": "内容", "order": 60, "page": "rss-home" }
+    ],
+    "routes": [
+      { "path": "/feed.xml", "tool": "plugin.rss.feed", "method": "GET", "public": true }
+    ],
+    "pages": [
+      {
+        "schemaVersion": 1,
+        "id": "rss-home",
+        "title": "RSS 订阅",
+        "slot": "admin.page",
+        "data": {
+          "summary": { "query": "plugin.rss.summary", "params": {} },
+          "recent": { "query": "plugin.rss.items", "params": {} }
+        },
+        "layout": {
+          "type": "stack",
+          "gap": "md",
+          "children": [
+            { "type": "alert", "value": "订阅地址：/p/acme.rss/feed.xml（公开路由，由本插件的 plugin.rss.feed 工具生成）" },
+            { "type": "stat-row", "items": [
+              { "label": "已发布文章", "value": "$data.summary.total" },
+              { "label": "最新一篇", "value": "$data.summary.latest" }
+            ] },
+            { "type": "card", "title": "订阅源条目", "children": [
+              { "type": "table", "source": "$data.recent.items", "columns": [
+                { "field": "title", "label": "标题" },
+                { "field": "slug", "label": "Slug" },
+                { "field": "status", "label": "状态", "component": "badge" }
+              ] }
+            ] }
+          ]
+        }
+      }
+    ]
+  }
+}

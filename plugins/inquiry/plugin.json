@@ -1,1 +1,125 @@
-{"contributes":{"pages":[{"data":{"recent":{"params":{},"query":"inquiry.list"},"stats":{"params":{},"query":"inquiry.stats"}},"id":"inquiry-board","layout":{"children":[{"items":[{"label":"本月询盘","value":"$data.stats.total"},{"label":"待跟进","value":"$data.stats.pending"},{"label":"已报价","value":"$data.stats.quoted"}],"type":"stat-row"},{"children":[{"children":[{"kind":"bar","labelField":"day","source":"$data.stats.daily","type":"chart","valueField":"count"}],"title":"近 7 天询盘量","type":"card"},{"children":[{"badgeField":"status","metaField":"country","source":"$data.recent.items","titleField":"company","type":"list"}],"title":"最新询盘","type":"card"}],"cols":2,"type":"grid"},{"level":"warning","type":"alert","value":"有询盘待跟进，建议优先处理。","visibleWhen":"$data.stats.pending > 0"}],"gap":"md","type":"stack"},"schemaVersion":1,"slot":"admin.page","title":"询盘看板"}],"tools":[{"cap":"inquiry:read","description":"询盘统计","name":"inquiry.stats","risk":"read"},{"cap":"inquiry:read","description":"询盘列表","name":"inquiry.list","risk":"read"},{"cap":"inquiry:write","description":"分配询盘跟进人","name":"inquiry.assign","risk":"write"}]},"entry":"index.js","id":"acme.inquiry","permissions":["inquiry:read","inquiry:write"],"provides":[],"requires":["ctx.tools"],"version":"1.0.0"}
+{
+  "contributes": {
+    "pages": [
+      {
+        "data": {
+          "recent": {
+            "params": {},
+            "query": "inquiry.list"
+          },
+          "stats": {
+            "params": {},
+            "query": "inquiry.stats"
+          }
+        },
+        "id": "inquiry-board",
+        "layout": {
+          "children": [
+            {
+              "items": [
+                {
+                  "label": "本月询盘",
+                  "value": "$data.stats.total"
+                },
+                {
+                  "label": "待跟进",
+                  "value": "$data.stats.pending"
+                },
+                {
+                  "label": "已报价",
+                  "value": "$data.stats.quoted"
+                }
+              ],
+              "type": "stat-row"
+            },
+            {
+              "children": [
+                {
+                  "children": [
+                    {
+                      "kind": "bar",
+                      "labelField": "day",
+                      "source": "$data.stats.daily",
+                      "type": "chart",
+                      "valueField": "count"
+                    }
+                  ],
+                  "title": "近 7 天询盘量",
+                  "type": "card"
+                },
+                {
+                  "children": [
+                    {
+                      "badgeField": "status",
+                      "metaField": "country",
+                      "source": "$data.recent.items",
+                      "titleField": "company",
+                      "type": "list"
+                    }
+                  ],
+                  "title": "最新询盘",
+                  "type": "card"
+                }
+              ],
+              "cols": 2,
+              "type": "grid"
+            },
+            {
+              "level": "warning",
+              "type": "alert",
+              "value": "有询盘待跟进，建议优先处理。",
+              "visibleWhen": "$data.stats.pending > 0"
+            }
+          ],
+          "gap": "md",
+          "type": "stack"
+        },
+        "schemaVersion": 1,
+        "slot": "admin.page",
+        "title": "询盘看板"
+      }
+    ],
+    "tools": [
+      {
+        "cap": "inquiry:read",
+        "description": "询盘统计",
+        "name": "inquiry.stats",
+        "risk": "read"
+      },
+      {
+        "cap": "inquiry:read",
+        "description": "询盘列表",
+        "name": "inquiry.list",
+        "risk": "read"
+      },
+      {
+        "cap": "inquiry:write",
+        "description": "分配询盘跟进人",
+        "name": "inquiry.assign",
+        "risk": "write"
+      }
+    ],
+    "menus": [
+      {
+        "id": "inquiry",
+        "label": "询盘",
+        "icon": "inbox",
+        "section": "内容",
+        "order": 50,
+        "page": "inquiry-board"
+      }
+    ]
+  },
+  "entry": "index.js",
+  "id": "acme.inquiry",
+  "permissions": [
+    "inquiry:read",
+    "inquiry:write"
+  ],
+  "provides": [],
+  "requires": [
+    "ctx.tools"
+  ],
+  "version": "1.0.0",
+  "name": "询盘"
+}

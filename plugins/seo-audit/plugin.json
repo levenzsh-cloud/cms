@@ -1,1 +1,149 @@
-{"contributes":{"hooks":[{"event":"entry.beforePublish","name":"beforePublish"}],"pages":[{"data":{"articles":{"params":{"type":"article"},"query":"content.list"},"summary":{"params":{},"query":"plugin.seo.summary"}},"id":"seo-audit","layout":{"children":[{"items":[{"label":"已审计文章","value":"$data.summary.total"},{"format":"number:1","label":"平均 SEO 分","value":"$data.summary.avgScore"},{"label":"未评分","value":"$data.summary.unscored"}],"type":"stat-row"},{"children":[{"columns":[{"field":"title","label":"标题"},{"component":"badge","field":"status","label":"状态"},{"component":"score-badge","field":"seoScore","label":"SEO 分"}],"rowActions":[{"action":{"params":{"id":"$row.id"},"toast":"审计完成","tool":"plugin.seo.audit"},"label":"重新审计"}],"source":"$data.articles.items","type":"table"}],"title":"文章列表","type":"card"},{"action":{"params":{},"toast":"批量审计完成","tool":"plugin.seo.audit_batch"},"confirm":{"body":"将对所有未评分文章运行 SEO 审计。","title":"确认批量审计？"},"label":"批量审计未评分文章","type":"button","variant":"primary"}],"gap":"md","type":"stack"},"schemaVersion":1,"slot":"admin.page","title":"SEO 审计"}],"tools":[{"cap":"content:read","description":"SEO 审计汇总","name":"plugin.seo.summary","risk":"read"},{"cap":"content:write","description":"审计单篇文章","name":"plugin.seo.audit","risk":"write"},{"cap":"content:write","description":"批量审计未评分文章","name":"plugin.seo.audit_batch","risk":"write"}]},"entry":"index.js","id":"acme.seo-audit","permissions":["content:read","content:write"],"provides":[],"requires":["ctx.content","ctx.tools"],"version":"1.0.0"}
+{
+  "contributes": {
+    "hooks": [
+      {
+        "event": "entry.beforePublish",
+        "name": "beforePublish"
+      }
+    ],
+    "pages": [
+      {
+        "data": {
+          "articles": {
+            "params": {
+              "type": "article"
+            },
+            "query": "content.list"
+          },
+          "summary": {
+            "params": {},
+            "query": "plugin.seo.summary"
+          }
+        },
+        "id": "seo-audit",
+        "layout": {
+          "children": [
+            {
+              "items": [
+                {
+                  "label": "已审计文章",
+                  "value": "$data.summary.total"
+                },
+                {
+                  "format": "number:1",
+                  "label": "平均 SEO 分",
+                  "value": "$data.summary.avgScore"
+                },
+                {
+                  "label": "未评分",
+                  "value": "$data.summary.unscored"
+                }
+              ],
+              "type": "stat-row"
+            },
+            {
+              "children": [
+                {
+                  "columns": [
+                    {
+                      "field": "title",
+                      "label": "标题"
+                    },
+                    {
+                      "component": "badge",
+                      "field": "status",
+                      "label": "状态"
+                    },
+                    {
+                      "component": "score-badge",
+                      "field": "seoScore",
+                      "label": "SEO 分"
+                    }
+                  ],
+                  "rowActions": [
+                    {
+                      "action": {
+                        "params": {
+                          "id": "$row.id"
+                        },
+                        "toast": "审计完成",
+                        "tool": "plugin.seo.audit"
+                      },
+                      "label": "重新审计"
+                    }
+                  ],
+                  "source": "$data.articles.items",
+                  "type": "table"
+                }
+              ],
+              "title": "文章列表",
+              "type": "card"
+            },
+            {
+              "action": {
+                "params": {},
+                "toast": "批量审计完成",
+                "tool": "plugin.seo.audit_batch"
+              },
+              "confirm": {
+                "body": "将对所有未评分文章运行 SEO 审计。",
+                "title": "确认批量审计？"
+              },
+              "label": "批量审计未评分文章",
+              "type": "button",
+              "variant": "primary"
+            }
+          ],
+          "gap": "md",
+          "type": "stack"
+        },
+        "schemaVersion": 1,
+        "slot": "admin.page",
+        "title": "SEO 审计"
+      }
+    ],
+    "tools": [
+      {
+        "cap": "content:read",
+        "description": "SEO 审计汇总",
+        "name": "plugin.seo.summary",
+        "risk": "read"
+      },
+      {
+        "cap": "content:write",
+        "description": "审计单篇文章",
+        "name": "plugin.seo.audit",
+        "risk": "write"
+      },
+      {
+        "cap": "content:write",
+        "description": "批量审计未评分文章",
+        "name": "plugin.seo.audit_batch",
+        "risk": "write"
+      }
+    ],
+    "menus": [
+      {
+        "id": "seo",
+        "label": "SEO 审计",
+        "icon": "gauge",
+        "section": "内容",
+        "order": 70,
+        "page": "seo-audit"
+      }
+    ]
+  },
+  "entry": "index.js",
+  "id": "acme.seo-audit",
+  "permissions": [
+    "content:read",
+    "content:write"
+  ],
+  "provides": [],
+  "requires": [
+    "ctx.content",
+    "ctx.tools"
+  ],
+  "version": "1.0.0",
+  "name": "SEO 审计"
+}
