@@ -70,6 +70,8 @@ let db_value = std::fs::read_to_string(&data_file)
 .ok()
 .and_then(|s| serde_json::from_str(&s).ok())
 .unwrap_or_else(seed_db);
+let mut db_value = db_value;
+crate::full::ensure_db(&mut db_value);
 let db = Arc::new(Mutex::new(db_value));
 let kernel = Kernel::new();
 let cms = Self {
@@ -128,7 +130,8 @@ let ty = params["type"].as_str().map(|s| s.to_string());
 let items: Vec<Json> = db.lock().unwrap()["entries"]
 .as_array().cloned().unwrap_or_default()
 .into_iter()
-.filter(|e| ty.is_none() || e["type"].as_str() == ty.as_deref())
+.filter(|e| ty.is_none() || e["postType"].as_str() == ty.as_deref())
+.map(|e| crate::full::flatten(&e))
 .collect();
 Ok(json!({"items": items}))
 })
@@ -141,6 +144,7 @@ Box::pin(async move {
 let id = params["id"].as_i64();
 Ok(db.lock().unwrap()["entries"].as_array().cloned().unwrap_or_default()
 .into_iter().find(|e| e["id"].as_i64() == id)
+.map(|e| crate::full::flatten(&e))
 .unwrap_or(Json::Null))
 })
 }));
@@ -149,24 +153,34 @@ ctx.register_tool("content.create", "write", "content:write", "创建条目（�
 Arc::new(move |params, _actor| {
 let (db, save, kernel) = (db.clone(), save.clone(), kernel.clone());
 Box::pin(async move {
-let id = {
+let ty = params["type"].as_str().unwrap_or("article").to_string();
+let title = params["title"].as_str().unwrap_or("未命名").to_string();
+let flat = json!({"type": ty, "title": title, "status": "draft",
+"body": params["body"].as_str().unwrap_or("")});
+let flat = kernel.dispatch("entry.beforeSave", flat).await?;
+let entry = {
 let mut guard = db.lock().unwrap();
-let id = guard["nextId"].as_i64().unwrap_or(100);
+let id = guard["nextId"].as_i64().unwrap_or(1000);
 guard["nextId"] = json!(id + 1);
-id
-};
+let mut data = json!({"title": flat["title"], "body": flat["body"]});
+if let Some(obj) = params["data"].as_object() {
+for (k, v) in obj { data[k] = v.clone(); }
+}
 let entry = json!({
-"id": id,
-"type": params["type"].as_str().unwrap_or("article"),
-"title": params["title"].as_str().unwrap_or("未命名"),
-"status": "draft", "seoScore": null,
-"body": params["body"].as_str().unwrap_or(""), "rev": 1,
-});
-let entry = kernel.dispatch("entry.beforeSave", entry).await?;
-db.lock().unwrap()["entries"].as_array_mut().unwrap().push(entry.clone());
+"id": id, "siteSlug": "default", "postType": ty,
+"slug": crate::full::slugify(&title), "locale": "zh-CN",
+"status": "draft", "draftData": data, "publishedData": null,
+"version": 1, "authorId": null,
+"createdAt": crate::full::now(), "updatedAt": crate::full::now(),
+"publishedAt": null, "scheduledAt": null, "unpublishAt": null,
+"trashedAt": null, "versions": []});
+guard["entries"].as_array_mut().unwrap().push(entry.clone());
+entry
+};
 save();
-let _ = kernel.dispatch("entry.afterSave", entry.clone()).await;
-Ok(entry)
+let out = crate::full::flatten(&entry);
+let _ = kernel.dispatch("entry.afterSave", out.clone()).await;
+Ok(out)
 })
 }));
 let (db, save) = (db1.clone(), save1.clone());
@@ -175,18 +189,20 @@ Arc::new(move |params, _actor| {
 let (db, save) = (db.clone(), save.clone());
 Box::pin(async move {
 let id = params["id"].as_i64();
+let out = {
 let mut guard = db.lock().unwrap();
 let entry = guard["entries"].as_array_mut().unwrap()
 .iter_mut().find(|e| e["id"].as_i64() == id)
 .ok_or_else(|| format!("条目不存在 {id:?}"))?;
 if let Some(patch) = params["patch"].as_object() {
 for (k, v) in patch {
-entry[k] = v.clone();
+entry["draftData"][k] = v.clone();
 }
 }
-entry["rev"] = json!(entry["rev"].as_i64().unwrap_or(1) + 1);
-let out = entry.clone();
-drop(guard);
+entry["version"] = json!(entry["version"].as_i64().unwrap_or(1) + 1);
+entry["updatedAt"] = json!(crate::full::now());
+crate::full::flatten(entry)
+};
 save();
 Ok(out)
 })
@@ -200,18 +216,25 @@ let id = params["id"].as_i64();
 let entry = db.lock().unwrap()["entries"].as_array().cloned().unwrap_or_default()
 .into_iter().find(|e| e["id"].as_i64() == id)
 .ok_or_else(|| format!("条目不存在 {id:?}"))?;
-let mut payload = entry.clone();
+let mut payload = crate::full::flatten(&entry);
 payload["_role"] = json!(actor.role);
 let checked = kernel.dispatch("entry.beforePublish", payload).await?;
 let out = {
 let mut guard = db.lock().unwrap();
 let stored = guard["entries"].as_array_mut().unwrap()
 .iter_mut().find(|e| e["id"].as_i64() == id).unwrap();
-*stored = checked;
-stored.as_object_mut().unwrap().remove("_role");
+if let Some(obj) = checked.as_object() {
+for (k, v) in obj {
+if !["id","type","status","slug","rev","_role"].contains(&k.as_str()) {
+stored["draftData"][k] = v.clone();
+}
+}
+}
 stored["status"] = json!("published");
-stored["rev"] = json!(stored["rev"].as_i64().unwrap_or(1) + 1);
-stored.clone()
+stored["publishedData"] = stored["draftData"].clone();
+stored["publishedAt"] = json!(crate::full::now());
+stored["version"] = json!(stored["version"].as_i64().unwrap_or(1) + 1);
+crate::full::flatten(stored)
 };
 save();
 let _ = kernel.dispatch("entry.afterPublish", out.clone()).await;
@@ -224,9 +247,10 @@ Arc::new(move |_params, _actor| {
 let db = db.clone();
 Box::pin(async move {
 let items: Vec<Json> = db.lock().unwrap()["entries"].as_array().cloned().unwrap_or_default()
-.into_iter().filter(|e| e["type"] == "product")
+.into_iter().filter(|e| e["postType"] == "product")
 .map(|e| json!({
-"name": e["title"], "sku": e["sku"], "stock": e["stock"],
+"name": e["draftData"]["title"], "sku": e["draftData"]["sku"],
+"stock": e["draftData"]["stock"],
 "status": if e["status"] == "published" { "已上架"} else { "草稿"},
 })).collect();
 Ok(json!({"items": items}))
@@ -238,10 +262,10 @@ Arc::new(move |_params, _actor| {
 let db = db.clone();
 Box::pin(async move {
 let ps: Vec<Json> = db.lock().unwrap()["entries"].as_array().cloned().unwrap_or_default()
-.into_iter().filter(|e| e["type"] == "product").collect();
+.into_iter().filter(|e| e["postType"] == "product").collect();
 Ok(json!({
 "total": ps.len(),
-"lowStock": ps.iter().filter(|p| p["stock"].as_i64().unwrap_or(0) < 20).count(),
+"lowStock": ps.iter().filter(|p| p["draftData"]["stock"].as_i64().unwrap_or(0) < 20).count(),
 "published": ps.iter().filter(|p| p["status"] == "published").count(),
 }))
 })
@@ -438,7 +462,20 @@ let caps: Option<Vec<String>> = match token {
 "demo-read" => Some(cms_kernel::role_caps("viewer").iter().map(|s| s.to_string()).collect()),
 "demo-write" => Some(cms_kernel::role_caps("editor").iter().map(|s| s.to_string()).collect()),
 "demo-admin" => Some(cms_kernel::role_caps("admin").iter().map(|s| s.to_string()).collect()),
-_ => None,
+_ => {
+let auth = crate::full::authenticate(self, token);
+if auth.api_key.is_some() || auth.user.is_some() {
+let mut caps = auth.caps.clone();
+// entry:* 能力映射到旧 content:* 工具能力
+if caps.iter().any(|c| c == "entry:read" || c == "*") { caps.push("content:read".into()); }
+if caps.iter().any(|c| c == "entry:create" || c == "*") { caps.push("content:write".into()); }
+if caps.iter().any(|c| c == "entry:publish" || c == "*") { caps.push("content:publish".into()); }
+if caps.iter().any(|c| c == "*") {
+caps.extend(cms_kernel::role_caps("owner").iter().map(|s| s.to_string()));
+}
+Some(caps)
+} else { None }
+}
 };
 let id = body["id"].clone();
 let reply = |result: Json| json!({"jsonrpc": "2.0", "id": id, "result": result});
@@ -475,7 +512,15 @@ let tools: Vec<Json> = comp["tools"].as_array().cloned().unwrap_or_default()
 reply(json!({"tools": tools}))
 }
 "tools/call" => {
-let name = body["params"]["name"].as_str().unwrap_or("");
+let raw_name = body["params"]["name"].as_str().unwrap_or("");
+let name = match raw_name {
+"cms_query_entries" => "content.list",
+"cms_get_entry" => "content.get",
+"cms_create_entry" => "content.create",
+"cms_update_entry" => "content.update",
+"cms_transition_entry" => "content.publish",
+other => other,
+};
 match self.kernel.call_tool(name, body["params"]["arguments"].clone(), &actor).await {
 Ok(value) => reply(json!({
 "content": [{"type": "text", "text": value.to_string()}],
@@ -492,7 +537,7 @@ Err(e) => fail(-32003, &e),
 let uri = body["params"]["uri"].as_str().unwrap_or("");
 let data = match uri {
 "cms://composition" => Some(self.kernel.dump_composition()),
-"cms://content-types" => Some(json!(["article", "product"])),
+"cms://content-types" => Some(self.db.lock().unwrap()["postTypes"].clone()),
 _ => None,
 };
 match data {

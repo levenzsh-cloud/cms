@@ -1,0 +1,28 @@
+{
+  "specVersion": 1,
+  "kind": "client",
+  "slug": "docs",
+  "name": "文档站",
+  "summary": "文档章节 + 文档页",
+  "category": "documentation",
+  "tags": [
+    "lumen-cms"
+  ],
+  "framework": "astro",
+  "coreVersion": ">=0.2.0",
+  "license": "MIT",
+  "author": {
+    "name": "Lumen CMS"
+  },
+  "planes": [
+    "delivery"
+  ],
+  "links": {
+    "demo": "https://example.com"
+  },
+  "schema": "schema/schema.json",
+  "seed": "schema/seed.ndjson",
+  "compatibleAdmins": [
+    "*"
+  ]
+}

@@ -1,0 +1,2579 @@
+//! 完整 CMS 引擎：三平面（Admin / Agent / Delivery）共用同一领域逻辑。
+//! 功能形态参考 OvertCMS（Apache-2.0）重新实现，见 docs/OVERT-MAPPING.md。
+//! 持久化暂为 JSON 文件（DB 接入后置），所有写操作落审计。
+
+use std::collections::HashMap;
+
+use serde_json::{json, Value as Json};
+
+use crate::cms::Cms;
+
+pub struct Resp {
+    pub status: u16,
+    pub body: Json,
+    pub text: Option<(String, String)>, // (content-type, body)
+}
+
+fn ok(body: Json) -> Resp {
+    Resp { status: 200, body, text: None }
+}
+fn created(body: Json) -> Resp {
+    Resp { status: 201, body, text: None }
+}
+fn text_resp(ct: &str, body: String) -> Resp {
+    Resp { status: 200, body: Json::Null, text: Some((ct.to_string(), body)) }
+}
+fn fail(status: u16, code: &str, message: &str) -> Resp {
+    Resp {
+        status,
+        body: json!({"error": {"code": code, "message": message, "applied": false}}),
+        text: None,
+    }
+}
+fn fail_issues(issues: Vec<Json>) -> Resp {
+    Resp {
+        status: 422,
+        body: json!({"error": {"code": "validation_failed", "message": "校验未通过", "applied": false, "issues": issues}}),
+        text: None,
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Auth {
+    pub user: Option<Json>,
+    pub api_key: Option<Json>,
+    pub caps: Vec<String>,
+    pub actor: String,
+    pub role: String,
+}
+
+impl Auth {
+    pub fn has(&self, cap: &str) -> bool {
+        self.caps.iter().any(|c| c == cap || c == "*")
+    }
+    fn require(&self, cap: &str) -> Result<(), Resp> {
+        if self.has(cap) {
+            Ok(())
+        } else if self.user.is_none() && self.api_key.is_none() {
+            Err(fail(401, "unauthorized", "请先登录"))
+        } else {
+            Err(fail(403, "forbidden", &format!("缺少能力 {cap}")))
+        }
+    }
+}
+
+pub fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn rand_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let _ = f.read_exact(&mut buf);
+    } else {
+        let t = now() as u64;
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = ((t >> (i % 8 * 8)) & 0xff) as u8 ^ (i as u8).wrapping_mul(37);
+        }
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// SHA-256（自实现，避免新依赖；密码/令牌只存哈希）
+pub fn sha256_hex(input: &str) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bytes = input.as_bytes();
+    let bitlen = (bytes.len() as u64) * 8;
+    let mut msg = bytes.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bitlen.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1); d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a); h[1] = h[1].wrapping_add(b); h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d); h[4] = h[4].wrapping_add(e); h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g); h[7] = h[7].wrapping_add(hh);
+    }
+    h.iter().map(|x| format!("{x:08x}")).collect()
+}
+
+fn hash_password(salt: &str, password: &str) -> String {
+    // 迭代哈希（生产应换 Argon2id，接口已隔离）
+    let mut cur = format!("{salt}:{password}");
+    for _ in 0..10_000 {
+        cur = sha256_hex(&cur);
+    }
+    cur
+}
+
+pub fn slugify(s: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let out = out.trim_matches('-').to_string();
+    if out.is_empty() { format!("entry-{}", rand_hex(3)) } else { out }
+}
+
+fn arr(db: &Json, key: &str) -> Vec<Json> {
+    db[key].as_array().cloned().unwrap_or_default()
+}
+
+fn next_id(db: &mut Json) -> i64 {
+    let id = db["nextId"].as_i64().unwrap_or(1000);
+    db["nextId"] = json!(id + 1);
+    id
+}
+
+fn audit(db: &mut Json, actor: &str, action: &str, resource: &str, diff: &str) {
+    let id = next_id(db);
+    if db["auditLogs"].is_null() {
+        db["auditLogs"] = json!([]);
+    }
+    db["auditLogs"].as_array_mut().unwrap().push(json!({
+        "id": id, "at": now(), "actor": actor, "action": action,
+        "resource": resource, "diff": diff,
+    }));
+}
+
+pub const FIELD_TYPES: &[&str] = &[
+    "string", "text", "slug", "rich_html", "number", "boolean", "date", "datetime", "time",
+    "url", "select", "reference", "image", "audio", "video", "file", "object", "list", "json",
+];
+
+fn field(key: &str, label: &str, ty: &str, required: bool, instruction: &str) -> Json {
+    json!({"key": key, "label": label, "type": ty, "required": required,
+           "instruction": instruction, "aiWritable": true, "filterable": false,
+           "sortable": false, "unique": false, "localized": false, "constraints": {}})
+}
+
+pub fn default_visibility() -> Json {
+    json!({
+        "allowIndexing": true, "titleTemplate": "%s | Lumen CMS",
+        "defaultDescription": "", "defaultOgImage": "", "twitterHandle": "",
+        "robots": {"crawlerPolicy": "search_only", "disallowPaths": ["/admin"], "customRules": ""},
+        "sitemap": {"enabled": true, "defaultChangeFreq": "weekly", "defaultPriority": 0.7},
+        "rss": {"enabled": true, "title": "", "description": "", "maxItems": 50},
+        "llms": {"enabled": true, "summary": "", "llmsFull": true, "maxFullEntries": 100},
+        "entity": {"type": "Organization", "name": "", "logo": "", "sameAs": []}
+    })
+}
+
+/// 旧版 DB 迁移 + 种子：站点/模型/组件/条目/媒体/重定向
+pub fn ensure_db(db: &mut Json) {
+    if !db["sites"].is_null() {
+        return;
+    }
+    let legacy = arr(db, "entries");
+    let t = now();
+    db["organization"] = json!({"id": 1, "slug": "default", "name": "我的组织",
+        "mfaPolicy": "optional",
+        "notifications": {"invitations": true, "securityAlerts": true, "agentAlerts": true}});
+    db["sites"] = json!([{
+        "id": 1, "slug": "default", "name": "默认站点", "baseUrl": "http://localhost:8000",
+        "timezone": "Asia/Shanghai", "defaultLocale": "zh-CN", "locales": ["zh-CN", "en"],
+        "instruction": "面向外贸企业的独立站内容：产品、文章、询盘转化。",
+        "agentWritesPaused": false, "deletedAt": null, "visibility": default_visibility(),
+        "createdAt": t
+    }]);
+    db["components"] = json!([
+        {"id": 11, "siteSlug": "default", "slug": "seo", "label": "SEO", "instruction": "搜索引擎与社交分享元数据",
+         "fields": [field("title","SEO 标题","string",false,"60 字以内，含核心关键词"),
+                    field("description","SEO 描述","text",false,"150 字以内，含行动号召"),
+                    field("ogImage","分享图","image",false,"1200x630")]},
+        {"id": 12, "siteSlug": "default", "slug": "link", "label": "链接", "instruction": "带文案的链接",
+         "fields": [field("label","文案","string",true,""), field("url","地址","url",true,"")]},
+        {"id": 13, "siteSlug": "default", "slug": "block_hero", "label": "Hero 区块", "instruction": "页面顶部主视觉区",
+         "fields": [field("heading","主标题","string",true,"一句话讲清价值"),
+                    field("subheading","副标题","text",false,""),
+                    field("cta","按钮","object",false,"")]},
+        {"id": 14, "siteSlug": "default", "slug": "block_text", "label": "文本区块", "instruction": "富文本段落",
+         "fields": [field("body","正文","rich_html",true,"语义化 HTML，不要 H1")]}
+    ]);
+    let mut article_fields = vec![
+        field("title", "标题", "string", true, "吸引点击但不标题党"),
+        field("slug", "Slug", "slug", false, "英文小写连字符"),
+        field("summary", "摘要", "text", false, "2-3 句概括全文"),
+        field("body", "正文", "rich_html", false, "语义化 HTML5，可内嵌 cms-block"),
+        field("cover", "封面图", "image", false, "必填 alt"),
+        field("tags", "标签", "list", false, "3-5 个"),
+        field("seoScore", "SEO 分", "number", false, "由 SEO 插件发布时写入"),
+        field("seo", "SEO", "object", false, ""),
+    ];
+    article_fields[7]["constraints"] = json!({"componentRef": "seo"});
+    article_fields[5]["constraints"] = json!({"of": {"type": "string"}});
+    let mut product_fields = vec![
+        field("title", "产品名", "string", true, ""),
+        field("slug", "Slug", "slug", false, ""),
+        field("sku", "SKU", "string", true, "唯一货号"),
+        field("price", "价格(USD)", "number", false, ""),
+        field("stock", "库存", "number", false, ""),
+        field("description", "描述", "rich_html", false, "卖点优先，参数用列表"),
+        field("image", "产品图", "image", false, ""),
+        field("category", "分类", "select", false, ""),
+    ];
+    product_fields[2]["unique"] = json!(true);
+    product_fields[7]["constraints"] = json!({"options": [
+        {"value": "chair", "label": "人体工学椅", "instruction": ""},
+        {"value": "desk", "label": "升降桌", "instruction": ""},
+        {"value": "accessory", "label": "配件", "instruction": ""}]});
+    db["postTypes"] = json!([
+        {"id": 21, "siteSlug": "default", "slug": "article", "singularName": "文章", "pluralName": "文章",
+         "kind": "collection", "instruction": "行业洞察与获客内容", "displayField": "title",
+         "slugSourceField": "title", "urlTemplate": "/article/{slug}",
+         "capabilities": {"draft": true, "publish": true, "schedule": true, "delete": true, "localize": true},
+         "fields": article_fields},
+        {"id": 22, "siteSlug": "default", "slug": "product", "singularName": "产品", "pluralName": "产品",
+         "kind": "collection", "instruction": "外贸产品目录", "displayField": "title",
+         "slugSourceField": "title", "urlTemplate": "/product/{slug}",
+         "capabilities": {"draft": true, "publish": true, "schedule": true, "delete": true, "localize": true},
+         "fields": product_fields},
+        {"id": 23, "siteSlug": "default", "slug": "author", "singularName": "作者", "pluralName": "作者",
+         "kind": "collection", "instruction": "内容作者", "displayField": "name",
+         "slugSourceField": "name", "urlTemplate": "/author/{slug}",
+         "capabilities": {"draft": true, "publish": true, "schedule": false, "delete": true, "localize": false},
+         "fields": [field("name","姓名","string",true,""), field("bio","简介","text",false,""),
+                    field("avatar","头像","image",false,"")]},
+        {"id": 24, "siteSlug": "default", "slug": "site_settings", "singularName": "站点设置", "pluralName": "站点设置",
+         "kind": "singleton", "instruction": "全站品牌设置", "displayField": "siteTitle",
+         "slugSourceField": "", "urlTemplate": "",
+         "capabilities": {"draft": true, "publish": true, "schedule": false, "delete": false, "localize": true},
+         "fields": [field("siteTitle","站名","string",true,""), field("tagline","标语","string",false,""),
+                    field("logo","Logo","image",false,""), field("contactEmail","联系邮箱","string",false,"")]}
+    ]);
+    let mut entries: Vec<Json> = Vec::new();
+    for e in &legacy {
+        let ty = e["type"].as_str().unwrap_or("article").to_string();
+        let title = e["title"].as_str().unwrap_or("未命名").to_string();
+        let mut data = json!({"title": title});
+        for k in ["body", "seoScore", "sku", "stock"] {
+            if !e[k].is_null() {
+                data[k] = e[k].clone();
+            }
+        }
+        if ty == "product" && data["price"].is_null() {
+            data["price"] = json!(199);
+            data["category"] = json!("chair");
+        }
+        let status = e["status"].as_str().unwrap_or("draft").to_string();
+        entries.push(json!({
+            "id": e["id"], "siteSlug": "default", "postType": ty,
+            "slug": slugify(&format!("{}-{}", ty, e["id"].as_i64().unwrap_or(0))),
+            "locale": "zh-CN", "status": status,
+            "draftData": data.clone(),
+            "publishedData": if status == "published" { data.clone() } else { Json::Null },
+            "version": e["rev"].as_i64().unwrap_or(1), "authorId": null,
+            "createdAt": t, "updatedAt": t,
+            "publishedAt": if status == "published" { json!(t) } else { Json::Null },
+            "scheduledAt": null, "unpublishAt": null, "trashedAt": null,
+            "versions": [{"version": 1, "at": t, "actor": "system", "message": "初始版本", "data": data, "status": status}]
+        }));
+    }
+    entries.push(json!({
+        "id": 50, "siteSlug": "default", "postType": "site_settings", "slug": "site_settings",
+        "locale": "zh-CN", "status": "published",
+        "draftData": {"siteTitle": "Lumen CMS", "tagline": "AI 原生无头 CMS", "contactEmail": "hello@example.com"},
+        "publishedData": {"siteTitle": "Lumen CMS", "tagline": "AI 原生无头 CMS", "contactEmail": "hello@example.com"},
+        "version": 1, "authorId": null, "createdAt": t, "updatedAt": t, "publishedAt": t,
+        "scheduledAt": null, "unpublishAt": null, "trashedAt": null, "versions": []
+    }));
+    db["entries"] = json!(entries);
+    db["media"] = json!([
+        {"id": 61, "siteSlug": "default", "filename": "atlas-x1.svg", "mimeType": "image/svg+xml",
+         "kind": "image", "byteSize": 412, "width": 1200, "height": 800,
+         "url": "", "dataUrl": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1200' height='800'%3E%3Crect width='1200' height='800' fill='%231e293b'/%3E%3Ctext x='60' y='420' font-size='72' fill='%23fff'%3EATLAS X1%3C/text%3E%3C/svg%3E",
+         "alt": "ATLAS X1 人体工学椅", "caption": "", "title": "ATLAS X1", "credit": "",
+         "focalPoint": {"x": 0.5, "y": 0.5}, "sha256": sha256_hex("atlas-x1"),
+         "createdAt": t, "createdBy": "system"}
+    ]);
+    db["users"] = json!([]);
+    db["sessions"] = json!([]);
+    db["invitations"] = json!([]);
+    db["apiKeys"] = json!([]);
+    db["redirects"] = json!([{"id": 71, "siteSlug": "default", "fromPath": "/old-guide",
+        "toPath": "/article/article-1", "statusCode": 301, "hits": 0, "createdAt": t}]);
+    db["webhooks"] = json!([]);
+    db["auditLogs"] = json!([]);
+    db["operations"] = json!({});
+    db["schemaVersions"] = json!([]);
+    if db["kv"].is_null() { db["kv"] = json!({}); }
+    if db["settings"].is_null() { db["settings"] = json!({}); }
+    if db["generatedPages"].is_null() { db["generatedPages"] = json!([]); }
+    if db["nextId"].as_i64().unwrap_or(0) < 1000 { db["nextId"] = json!(1000); }
+}
+
+/// 旧工具/插件看到的扁平条目形态
+pub fn flatten(e: &Json) -> Json {
+    let mut out = e["draftData"].as_object().cloned().unwrap_or_default();
+    out.insert("id".into(), e["id"].clone());
+    out.insert("type".into(), e["postType"].clone());
+    out.insert("status".into(), e["status"].clone());
+    out.insert("slug".into(), e["slug"].clone());
+    out.insert("rev".into(), e["version"].clone());
+    if !out.contains_key("title") {
+        if let Some(n) = e["draftData"]["name"].as_str() {
+            out.insert("title".into(), json!(n));
+        }
+    }
+    Json::Object(out)
+}
+
+fn site_of<'a>(db: &'a Json, slug: &str) -> Option<&'a Json> {
+    db["sites"].as_array()?.iter().find(|s| s["slug"] == slug && s["deletedAt"].is_null())
+}
+fn post_type<'a>(db: &'a Json, site: &str, slug: &str) -> Option<&'a Json> {
+    db["postTypes"].as_array()?.iter()
+        .find(|p| p["siteSlug"] == site && p["slug"] == slug)
+}
+
+/// 字段校验：必填（draft/publish 两级）、类型、约束。返回 issues[]
+fn validate_entry(db: &Json, pt: &Json, data: &Json, publishing: bool, self_id: Option<i64>) -> Vec<Json> {
+    let mut issues = Vec::new();
+    for f in pt["fields"].as_array().cloned().unwrap_or_default() {
+        let key = f["key"].as_str().unwrap_or("");
+        let label = f["label"].as_str().unwrap_or(key);
+        let ty = f["type"].as_str().unwrap_or("string");
+        let v = &data[key];
+        let empty = v.is_null() || v.as_str().map(|s| s.trim().is_empty()).unwrap_or(false);
+        let required = f["required"].as_bool().unwrap_or(false)
+            || (publishing && f["requiredOn"].as_str() == Some("publish"));
+        if required && empty {
+            issues.push(json!({"field": key, "label": label, "code": "required",
+                "message": format!("{label} 为必填"), "instruction": f["instruction"]}));
+            continue;
+        }
+        if empty {
+            continue;
+        }
+        let c = &f["constraints"];
+        let bad = |code: &str, msg: String| json!({"field": key, "label": label, "code": code,
+            "message": msg, "instruction": f["instruction"]});
+        match ty {
+            "number" => {
+                if !v.is_number() {
+                    issues.push(bad("type", format!("{label} 必须是数字")));
+                } else {
+                    let n = v.as_f64().unwrap();
+                    if let Some(min) = c["min"].as_f64() { if n < min { issues.push(bad("min", format!("{label} 不能小于 {min}"))); } }
+                    if let Some(max) = c["max"].as_f64() { if n > max { issues.push(bad("max", format!("{label} 不能大于 {max}"))); } }
+                    if c["integer"].as_bool().unwrap_or(false) && n.fract() != 0.0 {
+                        issues.push(bad("integer", format!("{label} 必须是整数")));
+                    }
+                }
+            }
+            "boolean" => if !v.is_boolean() { issues.push(bad("type", format!("{label} 必须是布尔"))); },
+            "select" => {
+                let opts: Vec<String> = c["options"].as_array().cloned().unwrap_or_default()
+                    .iter().filter_map(|o| o["value"].as_str().map(|s| s.to_string())).collect();
+                if !opts.is_empty() {
+                    let vals: Vec<String> = if v.is_array() {
+                        v.as_array().unwrap().iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()
+                    } else {
+                        vec![v.as_str().unwrap_or("").to_string()]
+                    };
+                    for val in vals {
+                        if !opts.contains(&val) {
+                            issues.push(bad("option", format!("{label} 的值 {val} 不在选项内")));
+                        }
+                    }
+                }
+            }
+            "url" => {
+                let s = v.as_str().unwrap_or("");
+                if !(s.starts_with("http://") || s.starts_with("https://") || s.starts_with('/')) {
+                    issues.push(bad("format", format!("{label} 必须是 URL")));
+                }
+            }
+            "list" => if !v.is_array() { issues.push(bad("type", format!("{label} 必须是列表"))); },
+            "object" | "json" => if !v.is_object() && !v.is_array() {
+                issues.push(bad("type", format!("{label} 必须是对象")));
+            },
+            _ => {
+                if let Some(s) = v.as_str() {
+                    if let Some(max) = c["maxLength"].as_u64() {
+                        if s.chars().count() as u64 > max {
+                            issues.push(bad("maxLength", format!("{label} 超过 {max} 字")));
+                        }
+                    }
+                    if c["format"].as_str() == Some("email") && !s.contains('@') {
+                        issues.push(bad("format", format!("{label} 必须是邮箱")));
+                    }
+                }
+            }
+        }
+        if f["unique"].as_bool().unwrap_or(false) {
+            let dup = arr(db, "entries").iter().any(|e| {
+                e["postType"] == pt["slug"] && e["id"].as_i64() != self_id
+                    && e["status"] != "trashed" && e["draftData"][key] == *v
+            });
+            if dup {
+                issues.push(bad("unique", format!("{label} 已被占用（唯一约束）")));
+            }
+        }
+    }
+    issues
+}
+
+fn public_user(u: &Json) -> Json {
+    json!({"id": u["id"], "email": u["email"], "displayName": u["displayName"],
+        "role": u["role"], "status": u["status"], "allowedPostTypes": u["allowedPostTypes"],
+        "bio": u["bio"], "title": u["title"], "timezone": u["timezone"], "locale": u["locale"],
+        "createdAt": u["createdAt"]})
+}
+
+fn caps_for_role(role: &str) -> Vec<String> {
+    cms_kernel::role_caps(role).iter().map(|s| s.to_string()).collect()
+}
+
+fn preset_scopes(preset: &str) -> Vec<&'static str> {
+    match preset {
+        "public_read" => vec!["delivery:read"],
+        "agent_drafter" => vec!["entries:read", "entries:write", "media:read", "media:write", "schema:read"],
+        "agent_publisher" => vec!["entries:read", "entries:write", "entries:publish", "entries:delete",
+                                  "media:read", "media:write", "media:delete", "schema:read"],
+        "schema_admin" => vec!["*"],
+        _ => vec!["delivery:read"],
+    }
+}
+
+fn scopes_to_caps(scopes: &[String]) -> Vec<String> {
+    let mut caps = Vec::new();
+    for s in scopes {
+        match s.as_str() {
+            "*" => return vec!["*".into()],
+            "delivery:read" => caps.extend(["entry:read", "media:read", "schema:read"].map(String::from)),
+            "entries:read" => caps.push("entry:read".into()),
+            "entries:write" => caps.extend(["entry:create", "entry:edit_all"].map(String::from)),
+            "entries:publish" => caps.push("entry:publish".into()),
+            "entries:delete" => caps.push("entry:delete".into()),
+            "media:read" => caps.push("media:read".into()),
+            "media:write" => caps.push("media:upload".into()),
+            "media:delete" => caps.push("media:delete".into()),
+            "schema:read" => caps.push("schema:read".into()),
+            "schema:write" => caps.push("schema:manage".into()),
+            "site:write" => caps.push("site:manage".into()),
+            other => caps.push(other.to_string()),
+        }
+    }
+    caps
+}
+
+/// 从 Bearer token 解析身份：会话 token 或 API key
+pub fn authenticate(cms: &Cms, token: &str) -> Auth {
+    if token.is_empty() {
+        return Auth::default();
+    }
+    let hash = sha256_hex(token);
+    let mut db = cms.db.lock().unwrap();
+    ensure_db(&mut db);
+    if let Some(sess) = arr(&db, "sessions").iter()
+        .find(|s| s["tokenHash"] == hash && s["expiresAt"].as_i64().unwrap_or(0) > now()).cloned()
+    {
+        if let Some(u) = arr(&db, "users").iter()
+            .find(|u| u["id"] == sess["userId"] && u["status"] == "active").cloned()
+        {
+            let role = u["role"].as_str().unwrap_or("viewer").to_string();
+            return Auth {
+                actor: format!("user:{}", u["email"].as_str().unwrap_or("")),
+                caps: caps_for_role(&role),
+                role,
+                user: Some(u),
+                api_key: None,
+            };
+        }
+    }
+    if let Some(k) = arr(&db, "apiKeys").iter()
+        .find(|k| k["secretHash"] == hash && k["revokedAt"].is_null()
+            && k["expiresAt"].as_i64().map(|e| e > now()).unwrap_or(true)).cloned()
+    {
+        let kid = k["id"].clone();
+        if let Some(stored) = db["apiKeys"].as_array_mut().unwrap()
+            .iter_mut().find(|x| x["id"] == kid)
+        {
+            stored["lastUsedAt"] = json!(now());
+        }
+        let scopes: Vec<String> = k["scopes"].as_array().cloned().unwrap_or_default()
+            .iter().filter_map(|s| s.as_str().map(|s| s.to_string())).collect();
+        return Auth {
+            actor: format!("api_key:{}", k["name"].as_str().unwrap_or("")),
+            caps: scopes_to_caps(&scopes),
+            role: "agent".into(),
+            user: None,
+            api_key: Some(k),
+        };
+    }
+    Auth::default()
+}
+
+fn fire_webhooks(db: &mut Json, site: &str, event: &str, payload: &Json) {
+    let hooks: Vec<Json> = arr(db, "webhooks").into_iter()
+        .filter(|w| w["siteSlug"] == site && w["enabled"].as_bool().unwrap_or(true)
+            && w["events"].as_array().map(|es| es.iter().any(|e| e == event || e == "*")).unwrap_or(false))
+        .collect();
+    for hook in hooks {
+        let url = hook["url"].as_str().unwrap_or("").to_string();
+        let body = json!({"event": event, "at": now(), "data": payload}).to_string();
+        let (status, detail) = http_post(&url, &body);
+        let did = next_id(db);
+        if let Some(stored) = db["webhooks"].as_array_mut().unwrap()
+            .iter_mut().find(|w| w["id"] == hook["id"])
+        {
+            if stored["deliveries"].is_null() { stored["deliveries"] = json!([]); }
+            stored["deliveries"].as_array_mut().unwrap().push(json!({
+                "id": did, "event": event, "status": status, "detail": detail,
+                "at": now(), "attempts": 1, "payload": payload}));
+        }
+    }
+}
+
+/// 极简 HTTP POST（https 记录为 pending，异步投递引擎后置）
+fn http_post(url: &str, body: &str) -> (String, String) {
+    use std::io::{Read, Write};
+    let Some(rest) = url.strip_prefix("http://") else {
+        return ("pending".into(), "https 投递待异步引擎".into());
+    };
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let addr = if hostport.contains(':') { hostport.to_string() } else { format!("{hostport}:80") };
+    match std::net::TcpStream::connect_timeout(
+        &addr.parse().unwrap_or_else(|_| "127.0.0.1:80".parse().unwrap()),
+        std::time::Duration::from_secs(3),
+    ) {
+        Ok(mut stream) => {
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: {hostport}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len());
+            let _ = stream.write_all(req.as_bytes());
+            let mut resp = String::new();
+            let _ = stream.read_to_string(&mut resp);
+            let code = resp.split_whitespace().nth(1).unwrap_or("?").to_string();
+            if code.starts_with('2') { ("delivered".into(), code) } else { ("failed".into(), code) }
+        }
+        Err(e) => ("failed".into(), e.to_string()),
+    }
+}
+
+fn push_version(e: &mut Json, actor: &str, message: &str) {
+    if e["versions"].is_null() { e["versions"] = json!([]); }
+    let v = e["version"].as_i64().unwrap_or(1);
+    let data = e["draftData"].clone();
+    let status = e["status"].clone();
+    e["versions"].as_array_mut().unwrap().push(json!({
+        "version": v, "at": now(), "actor": actor, "message": message,
+        "data": data, "status": status}));
+}
+
+/// 定时发布/下线惰性生效（每次读前扫一遍）
+fn apply_schedules(db: &mut Json) {
+    let t = now();
+    if let Some(entries) = db["entries"].as_array_mut() {
+        for e in entries.iter_mut() {
+            if e["status"] == "scheduled"
+                && e["scheduledAt"].as_i64().map(|s| s <= t).unwrap_or(false)
+            {
+                e["status"] = json!("published");
+                e["publishedData"] = e["draftData"].clone();
+                e["publishedAt"] = json!(t);
+            }
+            if e["status"] == "published"
+                && e["unpublishAt"].as_i64().map(|s| s <= t).unwrap_or(false)
+            {
+                e["status"] = json!("archived");
+                e["unpublishAt"] = Json::Null;
+            }
+        }
+    }
+}
+
+fn entry_view(e: &Json, pt: Option<&Json>) -> Json {
+    let display_field = pt.map(|p| p["displayField"].as_str().unwrap_or("title")).unwrap_or("title");
+    json!({
+        "id": e["id"], "siteSlug": e["siteSlug"], "postType": e["postType"],
+        "slug": e["slug"], "locale": e["locale"], "status": e["status"],
+        "title": e["draftData"][display_field].as_str()
+            .or_else(|| e["draftData"]["title"].as_str())
+            .or_else(|| e["draftData"]["name"].as_str()).unwrap_or("(未命名)"),
+        "draftData": e["draftData"], "publishedData": e["publishedData"],
+        "hasUnpublishedChanges": e["publishedData"] != e["draftData"] && !e["publishedData"].is_null(),
+        "version": e["version"], "etag": format!("\"v{}\"", e["version"].as_i64().unwrap_or(1)),
+        "authorId": e["authorId"], "createdAt": e["createdAt"], "updatedAt": e["updatedAt"],
+        "publishedAt": e["publishedAt"], "scheduledAt": e["scheduledAt"],
+        "unpublishAt": e["unpublishAt"], "trashedAt": e["trashedAt"],
+    })
+}
+
+fn delivery_view(e: &Json) -> Json {
+    let mut out = e["publishedData"].as_object().cloned().unwrap_or_default();
+    out.insert("id".into(), e["id"].clone());
+    out.insert("slug".into(), e["slug"].clone());
+    out.insert("locale".into(), e["locale"].clone());
+    out.insert("postType".into(), e["postType"].clone());
+    out.insert("publishedAt".into(), e["publishedAt"].clone());
+    out.insert("updatedAt".into(), e["updatedAt"].clone());
+    Json::Object(out)
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn published_entries(db: &Json, site: &str) -> Vec<Json> {
+    arr(db, "entries").into_iter()
+        .filter(|e| e["siteSlug"] == site && e["status"] == "published" && !e["publishedData"].is_null())
+        .collect()
+}
+
+fn artifact(db: &Json, site_slug: &str, name: &str) -> Option<(String, String)> {
+    let site = site_of(db, site_slug)?;
+    let vis = &site["visibility"];
+    let base = site["baseUrl"].as_str().unwrap_or("").trim_end_matches('/');
+    let entries = published_entries(db, site_slug);
+    let url_of = |e: &Json| -> String {
+        let pt = post_type(db, site_slug, e["postType"].as_str().unwrap_or(""));
+        let tpl = pt.map(|p| p["urlTemplate"].as_str().unwrap_or("")).unwrap_or("");
+        if tpl.is_empty() {
+            format!("{base}/{}/{}", e["postType"].as_str().unwrap_or(""), e["slug"].as_str().unwrap_or(""))
+        } else {
+            format!("{base}{}", tpl.replace("{slug}", e["slug"].as_str().unwrap_or("")))
+        }
+    };
+    match name {
+        "robots.txt" => {
+            let mut out = String::new();
+            if !vis["allowIndexing"].as_bool().unwrap_or(true) {
+                out.push_str("User-agent: *\nDisallow: /\n");
+                return Some(("text/plain".into(), out));
+            }
+            out.push_str("User-agent: *\nAllow: /\n");
+            for p in vis["robots"]["disallowPaths"].as_array().cloned().unwrap_or_default() {
+                out.push_str(&format!("Disallow: {}\n", p.as_str().unwrap_or("")));
+            }
+            match vis["robots"]["crawlerPolicy"].as_str().unwrap_or("search_only") {
+                "block_all" => {
+                    for bot in ["GPTBot", "ClaudeBot", "CCBot", "Google-Extended", "PerplexityBot"] {
+                        out.push_str(&format!("\nUser-agent: {bot}\nDisallow: /\n"));
+                    }
+                }
+                "search_only" => {
+                    for bot in ["GPTBot", "CCBot", "Google-Extended"] {
+                        out.push_str(&format!("\nUser-agent: {bot}\nDisallow: /\n"));
+                    }
+                    out.push_str("\nUser-agent: OAI-SearchBot\nAllow: /\nUser-agent: PerplexityBot\nAllow: /\n");
+                }
+                _ => {}
+            }
+            if let Some(custom) = vis["robots"]["customRules"].as_str() {
+                if !custom.is_empty() { out.push_str(&format!("\n{custom}\n")); }
+            }
+            out.push_str(&format!("\nSitemap: {base}/sitemap.xml\n"));
+            Some(("text/plain".into(), out))
+        }
+        "sitemap.xml" => {
+            let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
+            for e in &entries {
+                out.push_str(&format!("  <url><loc>{}</loc><changefreq>{}</changefreq><priority>{}</priority></url>\n",
+                    xml_escape(&url_of(e)),
+                    vis["sitemap"]["defaultChangeFreq"].as_str().unwrap_or("weekly"),
+                    vis["sitemap"]["defaultPriority"].as_f64().unwrap_or(0.7)));
+            }
+            out.push_str("</urlset>\n");
+            Some(("application/xml".into(), out))
+        }
+        "rss.xml" => {
+            let title = vis["rss"]["title"].as_str().filter(|s| !s.is_empty())
+                .unwrap_or(site["name"].as_str().unwrap_or(""));
+            let mut out = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\"><channel><title>{}</title><link>{base}</link><description>{}</description>\n",
+                xml_escape(title), xml_escape(vis["rss"]["description"].as_str().unwrap_or("")));
+            for e in entries.iter().take(vis["rss"]["maxItems"].as_u64().unwrap_or(50) as usize) {
+                let t = e["publishedData"]["title"].as_str().or(e["publishedData"]["name"].as_str()).unwrap_or("");
+                let d = e["publishedData"]["summary"].as_str().unwrap_or("");
+                out.push_str(&format!("<item><title>{}</title><link>{}</link><description>{}</description></item>\n",
+                    xml_escape(t), xml_escape(&url_of(e)), xml_escape(d)));
+            }
+            out.push_str("</channel></rss>\n");
+            Some(("application/rss+xml".into(), out))
+        }
+        "llms.txt" | "llms-full.txt" => {
+            let full = name == "llms-full.txt";
+            let mut out = format!("# {}\n\n", site["name"].as_str().unwrap_or(""));
+            if let Some(s) = vis["llms"]["summary"].as_str().filter(|s| !s.is_empty()) {
+                out.push_str(&format!("> {s}\n\n"));
+            }
+            if let Some(i) = site["instruction"].as_str().filter(|s| !s.is_empty()) {
+                out.push_str(&format!("{i}\n\n"));
+            }
+            for pt in arr(db, "postTypes").iter().filter(|p| p["siteSlug"] == site_slug && p["kind"] == "collection") {
+                out.push_str(&format!("## {}\n\n", pt["pluralName"].as_str().unwrap_or("")));
+                for e in entries.iter().filter(|e| e["postType"] == pt["slug"]) {
+                    let t = e["publishedData"]["title"].as_str().or(e["publishedData"]["name"].as_str()).unwrap_or("");
+                    let d = e["publishedData"]["summary"].as_str().unwrap_or("");
+                    out.push_str(&format!("- [{}]({}): {}\n", t, url_of(e), d));
+                    if full {
+                        if let Some(body) = e["publishedData"]["body"].as_str()
+                            .or(e["publishedData"]["description"].as_str())
+                        {
+                            let plain: String = body.chars().filter(|c| *c != '<' && *c != '>').collect();
+                            out.push_str(&format!("\n{}\n\n", plain.chars().take(2000).collect::<String>()));
+                        }
+                    }
+                }
+                out.push('\n');
+            }
+            Some(("text/plain".into(), out))
+        }
+        _ => None,
+    }
+}
+
+fn instruction_coverage(db: &Json, site: &str) -> Json {
+    let mut total = 0;
+    let mut filled = 0;
+    let mut missing: Vec<String> = Vec::new();
+    let mut check = |label: String, v: &Json| {
+        total += 1;
+        if v.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            filled += 1;
+        } else {
+            missing.push(label);
+        }
+    };
+    if let Some(s) = site_of(db, site) {
+        check("site.instruction".into(), &s["instruction"]);
+    }
+    for pt in arr(db, "postTypes").iter().filter(|p| p["siteSlug"] == site) {
+        check(format!("{}.instruction", pt["slug"].as_str().unwrap_or("")), &pt["instruction"]);
+        for f in pt["fields"].as_array().cloned().unwrap_or_default() {
+            check(format!("{}.{}", pt["slug"].as_str().unwrap_or(""), f["key"].as_str().unwrap_or("")),
+                  &f["instruction"]);
+        }
+    }
+    for c in arr(db, "components").iter().filter(|c| c["siteSlug"] == site) {
+        check(format!("component:{}", c["slug"].as_str().unwrap_or("")), &c["instruction"]);
+    }
+    json!({"total": total, "filled": filled,
+           "ratio": if total > 0 { filled as f64 / total as f64 } else { 1.0 },
+           "missing": missing.into_iter().take(30).collect::<Vec<_>>()})
+}
+
+/// 内置模板（参考 templates 仓库的 client 形态：schema + seed）
+pub fn builtin_templates() -> Vec<Json> {
+    vec![
+        json!({"slug": "blog", "kind": "client", "name": "博客", "category": "blog",
+            "summary": "文章 + 分类 + 作者的经典博客模型",
+            "schema": {"components": [], "postTypes": [
+                {"slug": "post", "singularName": "博文", "pluralName": "博文", "kind": "collection",
+                 "instruction": "博客文章", "displayField": "title", "slugSourceField": "title",
+                 "urlTemplate": "/blog/{slug}",
+                 "capabilities": {"draft": true, "publish": true, "schedule": true, "delete": true, "localize": true},
+                 "fields": [field("title","标题","string",true,""), field("slug","Slug","slug",false,""),
+                            field("summary","摘要","text",false,""), field("body","正文","rich_html",false,""),
+                            field("cover","封面","image",false,""), field("tags","标签","list",false,"")]},
+                {"slug": "category", "singularName": "分类", "pluralName": "分类", "kind": "collection",
+                 "instruction": "文章分类", "displayField": "name", "slugSourceField": "name",
+                 "urlTemplate": "/category/{slug}",
+                 "capabilities": {"draft": true, "publish": true, "schedule": false, "delete": true, "localize": false},
+                 "fields": [field("name","名称","string",true,""), field("description","描述","text",false,"")]}
+            ]},
+            "seed": [{"postType": "post", "slug": "hello-world", "status": "published",
+                      "data": {"title": "Hello World", "summary": "第一篇博文", "body": "<p>欢迎使用 Lumen CMS。</p>"}}]}),
+        json!({"slug": "docs", "kind": "client", "name": "文档站", "category": "documentation",
+            "summary": "文档章节 + 文档页，支持路径定 URL",
+            "schema": {"components": [], "postTypes": [
+                {"slug": "doc_section", "singularName": "章节", "pluralName": "章节", "kind": "collection",
+                 "instruction": "文档分组", "displayField": "title", "slugSourceField": "title",
+                 "urlTemplate": "",
+                 "capabilities": {"draft": true, "publish": true, "schedule": false, "delete": true, "localize": false},
+                 "fields": [field("title","标题","string",true,""), field("order","排序","number",false,"")]},
+                {"slug": "doc_page", "singularName": "文档页", "pluralName": "文档页", "kind": "collection",
+                 "instruction": "文档页面，path 决定 URL", "displayField": "title", "slugSourceField": "title",
+                 "urlTemplate": "/docs/{slug}",
+                 "capabilities": {"draft": true, "publish": true, "schedule": true, "delete": true, "localize": true},
+                 "fields": [field("title","标题","string",true,""), field("path","路径","string",false,"如 guide/getting-started"),
+                            field("body","正文","rich_html",false,"支持代码块与表格"),
+                            field("section","所属章节","reference",false,"")]}
+            ]},
+            "seed": [{"postType": "doc_page", "slug": "getting-started", "status": "published",
+                      "data": {"title": "快速开始", "path": "guide/getting-started", "body": "<p>五分钟上手。</p>"}}]}),
+        json!({"slug": "foreign-trade", "kind": "client", "name": "外贸独立站", "category": "marketing",
+            "summary": "产品目录 + 文章 + 询盘，面向 B2B 外贸",
+            "schema": {"components": [], "postTypes": [
+                {"slug": "inquiry", "singularName": "询盘", "pluralName": "询盘", "kind": "collection",
+                 "instruction": "客户询盘记录", "displayField": "company", "slugSourceField": "company",
+                 "urlTemplate": "",
+                 "capabilities": {"draft": true, "publish": false, "schedule": false, "delete": true, "localize": false},
+                 "fields": [field("company","公司","string",true,""), field("contact","联系人","string",false,""),
+                            field("email","邮箱","string",false,""), field("country","国家","string",false,""),
+                            field("message","需求","text",false,""), field("status","状态","select",false,"")]}
+            ]},
+            "seed": []}),
+    ]
+}
+
+fn apply_schema(db: &mut Json, site: &str, schema: &Json, actor: &str) -> Json {
+    let mut created = Vec::new();
+    let mut updated = Vec::new();
+    for c in schema["components"].as_array().cloned().unwrap_or_default() {
+        let slug = c["slug"].as_str().unwrap_or("").to_string();
+        if slug.is_empty() { continue; }
+        let exists = arr(db, "components").iter().any(|x| x["siteSlug"] == site && x["slug"] == slug);
+        let mut comp = c.clone();
+        comp["siteSlug"] = json!(site);
+        if exists {
+            if let Some(stored) = db["components"].as_array_mut().unwrap()
+                .iter_mut().find(|x| x["siteSlug"] == site && x["slug"] == slug)
+            {
+                let id = stored["id"].clone();
+                *stored = comp;
+                stored["id"] = id;
+            }
+            updated.push(json!(format!("component:{slug}")));
+        } else {
+            comp["id"] = json!(next_id(db));
+            db["components"].as_array_mut().unwrap().push(comp);
+            created.push(json!(format!("component:{slug}")));
+        }
+    }
+    for p in schema["postTypes"].as_array().cloned().unwrap_or_default() {
+        let slug = p["slug"].as_str().unwrap_or("").to_string();
+        if slug.is_empty() { continue; }
+        let exists = arr(db, "postTypes").iter().any(|x| x["siteSlug"] == site && x["slug"] == slug);
+        let mut pt = p.clone();
+        pt["siteSlug"] = json!(site);
+        if exists {
+            if let Some(stored) = db["postTypes"].as_array_mut().unwrap()
+                .iter_mut().find(|x| x["siteSlug"] == site && x["slug"] == slug)
+            {
+                let id = stored["id"].clone();
+                *stored = pt;
+                stored["id"] = id;
+            }
+            updated.push(json!(format!("postType:{slug}")));
+        } else {
+            pt["id"] = json!(next_id(db));
+            db["postTypes"].as_array_mut().unwrap().push(pt);
+            created.push(json!(format!("postType:{slug}")));
+        }
+    }
+    audit(db, actor, "schema.apply", site, &format!("created={} updated={}", created.len(), updated.len()));
+    json!({"created": created, "updated": updated})
+}
+
+fn codegen_ts(db: &Json, site: &str) -> String {
+    let mut out = String::from("// 由 Lumen CMS schema 生成，请勿手改\n\n");
+    let ts_type = |ty: &str| match ty {
+        "number" => "number",
+        "boolean" => "boolean",
+        "list" => "unknown[]",
+        "object" | "json" => "Record<string, unknown>",
+        _ => "string",
+    };
+    for pt in arr(db, "postTypes").iter().filter(|p| p["siteSlug"] == site) {
+        let name: String = pt["slug"].as_str().unwrap_or("")
+            .split('_').map(|w| {
+                let mut c = w.chars();
+                match c.next() { Some(f) => f.to_ascii_uppercase().to_string() + c.as_str(), None => String::new() }
+            }).collect();
+        out.push_str(&format!("export interface {name}Entry {{\n  id: number;\n  slug: string;\n  locale: string;\n"));
+        for f in pt["fields"].as_array().cloned().unwrap_or_default() {
+            let opt = if f["required"].as_bool().unwrap_or(false) { "" } else { "?" };
+            let instr = f["instruction"].as_str().unwrap_or("");
+            if !instr.is_empty() {
+                out.push_str(&format!("  /** {} */\n", instr.replace("*/", "")));
+            }
+            out.push_str(&format!("  {}{}: {};\n", f["key"].as_str().unwrap_or(""),
+                opt, ts_type(f["type"].as_str().unwrap_or("string"))));
+        }
+        out.push_str("}\n\n");
+    }
+    out
+}
+
+fn seg(path: &str) -> Vec<String> {
+    path.trim_matches('/').split('/').filter(|s| !s.is_empty())
+        .map(|s| s.replace("%20", " ")).collect()
+}
+
+pub async fn dispatch(
+    cms: &Cms,
+    method: &str,
+    path: &str,
+    query: &HashMap<String, String>,
+    body: &Json,
+    auth: &Auth,
+    idem: Option<&str>,
+) -> Resp {
+    let resp = dispatch_inner(cms, method, path, query, body, auth, idem).await;
+    cms.save();
+    resp
+}
+
+async fn dispatch_inner(
+    cms: &Cms,
+    method: &str,
+    path: &str,
+    query: &HashMap<String, String>,
+    body: &Json,
+    auth: &Auth,
+    idem: Option<&str>,
+) -> Resp {
+    let parts = seg(path);
+    // 根级产物
+    match path {
+        "/sitemap.xml" | "/robots.txt" | "/rss.xml" | "/llms.txt" | "/llms-full.txt" => {
+            let name = path.trim_start_matches('/');
+            let mut db = cms.db.lock().unwrap();
+            ensure_db(&mut db);
+            apply_schedules(&mut db);
+            return match artifact(&db, "default", name) {
+                Some((ct, b)) => text_resp(&ct, b),
+                None => fail(404, "not_found", "产物不存在"),
+            };
+        }
+        "/.well-known/agent-cms.json" => {
+            return ok(json!({
+                "name": "Lumen CMS", "version": "0.2.0",
+                "planes": {"delivery": "/delivery/v1", "agent": "/agent/v1",
+                           "admin": "/admin-api/v1", "mcp": "/mcp"},
+                "auth": "Bearer API key（public_read/agent_drafter/agent_publisher/schema_admin）",
+                "llmsTxt": "/llms.txt", "prompt": "/agent/v1/prompt"
+            }));
+        }
+        _ => {}
+    }
+    if parts.len() >= 2 && parts[0] == "delivery" {
+        return delivery(cms, &parts[2..], query, auth);
+    }
+    if parts.len() >= 2 && parts[0] == "agent" {
+        return agent(cms, method, &parts[2..], query, body, auth, idem).await;
+    }
+    if parts.len() >= 2 && parts[0] == "admin-api" {
+        return admin(cms, method, &parts[2..], query, body, auth, idem).await;
+    }
+    fail(404, "not_found", "路由不存在")
+}
+
+fn delivery(cms: &Cms, parts: &[String], query: &HashMap<String, String>, _auth: &Auth) -> Resp {
+    let mut db = cms.db.lock().unwrap();
+    ensure_db(&mut db);
+    apply_schedules(&mut db);
+    let site_slug = query.get("site").cloned().unwrap_or_else(|| "default".into());
+    let Some(site) = site_of(&db, &site_slug).cloned() else {
+        return fail(404, "not_found", "站点不存在");
+    };
+    match parts {
+        [] => ok(json!({"plane": "delivery", "site": site_slug})),
+        [p] if p == "site" => ok(json!({
+            "slug": site["slug"], "name": site["name"], "baseUrl": site["baseUrl"],
+            "defaultLocale": site["defaultLocale"], "locales": site["locales"],
+            "instruction": site["instruction"]})),
+        [p] if p == "visibility" => ok(site["visibility"].clone()),
+        [p] if p == "redirects" => ok(json!({"items": arr(&db, "redirects").into_iter()
+            .filter(|r| r["siteSlug"] == site_slug).collect::<Vec<_>>()})),
+        [p] if ["sitemap.xml", "robots.txt", "rss.xml", "llms.txt", "llms-full.txt"].contains(&p.as_str()) => {
+            match artifact(&db, &site_slug, p) {
+                Some((ct, b)) => text_resp(&ct, b),
+                None => fail(404, "not_found", "产物不存在"),
+            }
+        }
+        [p] if p == "sitemap.json" => {
+            let items: Vec<Json> = published_entries(&db, &site_slug).iter()
+                .map(|e| json!({"postType": e["postType"], "slug": e["slug"],
+                                 "updatedAt": e["updatedAt"]})).collect();
+            ok(json!({"items": items}))
+        }
+        [p, slug] if p == "singletons" => {
+            match arr(&db, "entries").iter()
+                .find(|e| e["siteSlug"] == site_slug && e["postType"] == *slug
+                    && e["status"] == "published")
+            {
+                Some(e) => ok(delivery_view(e)),
+                None => fail(404, "not_found", "单例不存在或未发布"),
+            }
+        }
+        [p, id] if p == "media" => {
+            match arr(&db, "media").iter().find(|m| m["id"].to_string() == *id) {
+                Some(m) => ok(json!({"id": m["id"], "filename": m["filename"],
+                    "mimeType": m["mimeType"], "url": m["url"], "dataUrl": m["dataUrl"],
+                    "alt": m["alt"], "caption": m["caption"], "focalPoint": m["focalPoint"]})),
+                None => fail(404, "not_found", "媒体不存在"),
+            }
+        }
+        [pt] => {
+            if post_type(&db, &site_slug, pt).is_none() {
+                return fail(404, "not_found", "内容类型不存在");
+            }
+            let limit: usize = query.get("limit").and_then(|s| s.parse().ok()).unwrap_or(20).min(100);
+            let locale = query.get("locale").cloned();
+            let mut items: Vec<Json> = published_entries(&db, &site_slug).into_iter()
+                .filter(|e| e["postType"] == *pt)
+                .filter(|e| locale.is_none() || e["locale"].as_str() == locale.as_deref())
+                .collect();
+            if query.get("sort").map(|s| s.as_str()) == Some("-publishedAt") {
+                items.sort_by_key(|e| -e["publishedAt"].as_i64().unwrap_or(0));
+            }
+            let total = items.len();
+            ok(json!({"items": items.into_iter().take(limit).map(|e| delivery_view(&e)).collect::<Vec<_>>(),
+                      "total": total}))
+        }
+        [pt, id_or_slug] => {
+            match published_entries(&db, &site_slug).iter()
+                .find(|e| e["postType"] == *pt
+                    && (e["slug"].as_str() == Some(id_or_slug.as_str())
+                        || e["id"].to_string() == *id_or_slug))
+            {
+                Some(e) => ok(delivery_view(e)),
+                None => fail(404, "not_found", "条目不存在或未发布"),
+            }
+        }
+        _ => fail(404, "not_found", "路由不存在"),
+    }
+}
+
+async fn agent(
+    cms: &Cms, method: &str, parts: &[String],
+    query: &HashMap<String, String>, body: &Json, auth: &Auth, idem: Option<&str>,
+) -> Resp {
+    if parts == ["health"] {
+        return ok(json!({"ok": true, "plane": "agent"}));
+    }
+    if auth.api_key.is_none() && auth.user.is_none() {
+        return fail(401, "unauthorized", "Agent 平面需要 API key");
+    }
+    let site_slug = auth.api_key.as_ref()
+        .and_then(|k| k["siteSlug"].as_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| "default".into());
+    if method != "GET" {
+        let paused = {
+            let db = cms.db.lock().unwrap();
+            site_of(&db, &site_slug).map(|s| s["agentWritesPaused"].as_bool().unwrap_or(false))
+                .unwrap_or(false)
+        };
+        if paused {
+            return fail(423, "agent_writes_paused", "站点已暂停 agent 写入（熔断）");
+        }
+    }
+    // 映射到 admin 处理器：agent 路径补上 sites/{site}
+    let mut mapped: Vec<String> = vec!["sites".into(), site_slug.clone()];
+    match parts {
+        [p] if p == "prompt" => {
+            let db = cms.db.lock().unwrap();
+            let site = site_of(&db, &site_slug).cloned().unwrap_or(Json::Null);
+            let mut out = format!("# {} 内容编辑指南\n\n{}\n\n", site["name"].as_str().unwrap_or(""),
+                site["instruction"].as_str().unwrap_or(""));
+            for pt in arr(&db, "postTypes").iter().filter(|p| p["siteSlug"] == site_slug) {
+                out.push_str(&format!("## {} ({})\n{}\n", pt["pluralName"].as_str().unwrap_or(""),
+                    pt["slug"].as_str().unwrap_or(""), pt["instruction"].as_str().unwrap_or("")));
+                for f in pt["fields"].as_array().cloned().unwrap_or_default() {
+                    out.push_str(&format!("- `{}` {} ({}){}\n", f["key"].as_str().unwrap_or(""),
+                        f["label"].as_str().unwrap_or(""), f["type"].as_str().unwrap_or(""),
+                        f["instruction"].as_str().filter(|s| !s.is_empty())
+                            .map(|s| format!("：{s}")).unwrap_or_default()));
+                }
+                out.push('\n');
+            }
+            return text_resp("text/markdown", out);
+        }
+        [p] if p == "schema" => mapped.push("schema".into()),
+        [p, rest @ ..] if p == "schema" => {
+            // schema/components | schema/post-types[/{slug}]
+            mapped.extend(rest.iter().cloned());
+        }
+        [p] if p == "site" => {
+            return admin(cms, method, &["sites".into(), site_slug], query, body, auth, idem).await;
+        }
+        _ => mapped.extend(parts.iter().cloned()),
+    }
+    admin(cms, method, &mapped, query, body, auth, idem).await
+}
+
+async fn admin(
+    cms: &Cms, method: &str, parts: &[String],
+    query: &HashMap<String, String>, body: &Json, auth: &Auth, idem: Option<&str>,
+) -> Resp {
+    // ---- 认证（公开）----
+    match (method, parts) {
+        ("GET", [p, s]) if p == "auth" && s == "status" => {
+            let mut db = cms.db.lock().unwrap();
+            ensure_db(&mut db);
+            return ok(json!({"setupRequired": arr(&db, "users").is_empty(),
+                             "authenticated": auth.user.is_some(),
+                             "user": auth.user.as_ref().map(public_user)}));
+        }
+        ("POST", [p, s]) if p == "auth" && s == "setup" => {
+            let mut db = cms.db.lock().unwrap();
+            ensure_db(&mut db);
+            if !arr(&db, "users").is_empty() {
+                return fail(409, "already_setup", "已初始化，请直接登录");
+            }
+            if let Ok(token) = std::env::var("CMS_SETUP_TOKEN") {
+                if body["setupToken"].as_str() != Some(token.as_str()) {
+                    return fail(403, "bad_setup_token", "setup token 不正确");
+                }
+            }
+            let email = body["email"].as_str().unwrap_or("").trim().to_string();
+            let password = body["password"].as_str().unwrap_or("");
+            if !email.contains('@') || password.len() < 8 {
+                return fail(422, "validation_failed", "邮箱无效或密码少于 8 位");
+            }
+            let salt = rand_hex(16);
+            let uid = next_id(&mut db);
+            let user = json!({"id": uid, "email": email,
+                "displayName": body["displayName"].as_str().unwrap_or("Owner"),
+                "role": "owner", "status": "active", "salt": salt,
+                "passwordHash": hash_password(&salt, password),
+                "allowedPostTypes": [], "bio": "", "title": "",
+                "timezone": "Asia/Shanghai", "locale": "zh-CN", "createdAt": now()});
+            db["users"].as_array_mut().unwrap().push(user.clone());
+            let token = rand_hex(32);
+            db["sessions"].as_array_mut().unwrap().push(json!({
+                "tokenHash": sha256_hex(&token), "userId": uid,
+                "createdAt": now(), "expiresAt": now() + 7 * 86400}));
+            audit(&mut db, &format!("user:{email}"), "auth.setup", "organization", "创建 owner");
+            return created(json!({"token": token, "user": public_user(&user)}));
+        }
+        ("POST", [p, s]) if p == "auth" && s == "login" => {
+            let mut db = cms.db.lock().unwrap();
+            ensure_db(&mut db);
+            let email = body["email"].as_str().unwrap_or("");
+            let password = body["password"].as_str().unwrap_or("");
+            let user = arr(&db, "users").into_iter()
+                .find(|u| u["email"] == email && u["status"] == "active");
+            match user {
+                Some(u) if hash_password(u["salt"].as_str().unwrap_or(""), password)
+                    == u["passwordHash"].as_str().unwrap_or("") =>
+                {
+                    let token = rand_hex(32);
+                    db["sessions"].as_array_mut().unwrap().push(json!({
+                        "tokenHash": sha256_hex(&token), "userId": u["id"],
+                        "createdAt": now(), "expiresAt": now() + 7 * 86400}));
+                    audit(&mut db, &format!("user:{email}"), "auth.login", "session", "");
+                    return ok(json!({"token": token, "user": public_user(&u)}));
+                }
+                _ => return fail(401, "bad_credentials", "邮箱或密码不正确"),
+            }
+        }
+        ("POST", [p, s]) if p == "auth" && s == "forgot-password" => {
+            let mut db = cms.db.lock().unwrap();
+            ensure_db(&mut db);
+            let email = body["email"].as_str().unwrap_or("");
+            let token = rand_hex(24);
+            if let Some(u) = db["users"].as_array_mut().unwrap()
+                .iter_mut().find(|u| u["email"] == email)
+            {
+                u["resetTokenHash"] = json!(sha256_hex(&token));
+                u["resetExpiresAt"] = json!(now() + 3600);
+            }
+            // 未接 SMTP 时把 token 回给本地管理员（生产接邮件后移除）
+            return ok(json!({"ok": true, "message": "若邮箱存在，重置链接已生成",
+                             "devResetToken": token}));
+        }
+        ("POST", [p, s]) if p == "auth" && s == "reset-password" => {
+            let mut db = cms.db.lock().unwrap();
+            ensure_db(&mut db);
+            let hash = sha256_hex(body["token"].as_str().unwrap_or(""));
+            let password = body["password"].as_str().unwrap_or("");
+            if password.len() < 8 {
+                return fail(422, "validation_failed", "密码少于 8 位");
+            }
+            let found = db["users"].as_array_mut().unwrap().iter_mut()
+                .find(|u| u["resetTokenHash"] == hash
+                    && u["resetExpiresAt"].as_i64().unwrap_or(0) > now());
+            match found {
+                Some(u) => {
+                    let salt = rand_hex(16);
+                    u["salt"] = json!(salt);
+                    u["passwordHash"] = json!(hash_password(&salt, password));
+                    u["resetTokenHash"] = Json::Null;
+                    return ok(json!({"ok": true}));
+                }
+                None => return fail(400, "bad_token", "重置 token 无效或过期"),
+            }
+        }
+        ("POST", [p, s]) if p == "invitations" && s == "accept" => {
+            let mut db = cms.db.lock().unwrap();
+            ensure_db(&mut db);
+            let hash = sha256_hex(body["token"].as_str().unwrap_or(""));
+            let inv = arr(&db, "invitations").into_iter()
+                .find(|i| i["tokenHash"] == hash && i["acceptedAt"].is_null()
+                    && i["expiresAt"].as_i64().unwrap_or(0) > now());
+            let Some(inv) = inv else {
+                return fail(400, "bad_token", "邀请无效或过期");
+            };
+            let password = body["password"].as_str().unwrap_or("");
+            if password.len() < 8 {
+                return fail(422, "validation_failed", "密码少于 8 位");
+            }
+            let salt = rand_hex(16);
+            let uid = next_id(&mut db);
+            let user = json!({"id": uid, "email": inv["email"],
+                "displayName": body["displayName"].as_str().unwrap_or(""),
+                "role": inv["role"], "status": "active", "salt": salt,
+                "passwordHash": hash_password(&salt, password),
+                "allowedPostTypes": inv["allowedPostTypes"], "bio": "", "title": "",
+                "timezone": "Asia/Shanghai", "locale": "zh-CN", "createdAt": now()});
+            db["users"].as_array_mut().unwrap().push(user.clone());
+            if let Some(stored) = db["invitations"].as_array_mut().unwrap()
+                .iter_mut().find(|i| i["id"] == inv["id"])
+            {
+                stored["acceptedAt"] = json!(now());
+            }
+            let token = rand_hex(32);
+            db["sessions"].as_array_mut().unwrap().push(json!({
+                "tokenHash": sha256_hex(&token), "userId": uid,
+                "createdAt": now(), "expiresAt": now() + 7 * 86400}));
+            return created(json!({"token": token, "user": public_user(&user)}));
+        }
+        _ => {}
+    }
+
+    if auth.user.is_none() && auth.api_key.is_none() {
+        return fail(401, "unauthorized", "请先登录");
+    }
+
+    match (method, parts) {
+        ("GET", [p, s]) if p == "auth" && s == "me" => {
+            return ok(json!({"user": auth.user.as_ref().map(public_user),
+                             "caps": auth.caps, "role": auth.role}));
+        }
+        ("POST", [p, s]) if p == "auth" && (s == "logout" || s == "logout-all") => {
+            let mut db = cms.db.lock().unwrap();
+            if let Some(u) = &auth.user {
+                let uid = u["id"].clone();
+                if s == "logout-all" {
+                    db["sessions"] = json!(arr(&db, "sessions").into_iter()
+                        .filter(|x| x["userId"] != uid).collect::<Vec<_>>());
+                }
+            }
+            return ok(json!({"ok": true}));
+        }
+        ("POST", [p, s]) if p == "auth" && s == "change-password" => {
+            let Some(me) = &auth.user else { return fail(401, "unauthorized", "请先登录") };
+            let mut db = cms.db.lock().unwrap();
+            let uid = me["id"].clone();
+            let current = body["currentPassword"].as_str().unwrap_or("");
+            let new = body["newPassword"].as_str().unwrap_or("");
+            if new.len() < 8 {
+                return fail(422, "validation_failed", "新密码少于 8 位");
+            }
+            let stored = db["users"].as_array_mut().unwrap()
+                .iter_mut().find(|u| u["id"] == uid);
+            match stored {
+                Some(u) if hash_password(u["salt"].as_str().unwrap_or(""), current)
+                    == u["passwordHash"].as_str().unwrap_or("") =>
+                {
+                    let salt = rand_hex(16);
+                    u["salt"] = json!(salt);
+                    u["passwordHash"] = json!(hash_password(&salt, new));
+                    return ok(json!({"ok": true}));
+                }
+                _ => return fail(400, "bad_credentials", "当前密码不正确"),
+            }
+        }
+        ("GET", [p]) if p == "organization" => {
+            let db = cms.db.lock().unwrap();
+            return ok(db["organization"].clone());
+        }
+        ("PATCH", [p]) if p == "organization" => {
+            if let Err(r) = auth.require("org:manage") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            for k in ["name", "slug", "mfaPolicy", "notifications"] {
+                if !body[k].is_null() {
+                    db["organization"][k] = body[k].clone();
+                }
+            }
+            audit(&mut db, &auth.actor, "organization.update", "organization", "");
+            return ok(db["organization"].clone());
+        }
+        ("GET", [p]) if p == "users" => {
+            if let Err(r) = auth.require("user:manage") { return r; }
+            let db = cms.db.lock().unwrap();
+            return ok(json!({"items": arr(&db, "users").iter().map(public_user).collect::<Vec<_>>()}));
+        }
+        ("GET", [p, id]) if p == "users" => {
+            if let Err(r) = auth.require("user:manage") { return r; }
+            let db = cms.db.lock().unwrap();
+            return match arr(&db, "users").iter().find(|u| u["id"].to_string() == *id) {
+                Some(u) => ok(public_user(u)),
+                None => fail(404, "not_found", "用户不存在"),
+            };
+        }
+        ("PATCH", [p, id, action]) if p == "users" && (action == "profile" || action == "role") => {
+            let is_self = auth.user.as_ref().map(|u| u["id"].to_string() == *id).unwrap_or(false);
+            if action == "role" || !is_self {
+                if let Err(r) = auth.require("user:manage") { return r; }
+            }
+            let mut db = cms.db.lock().unwrap();
+            let Some(u) = db["users"].as_array_mut().unwrap()
+                .iter_mut().find(|u| u["id"].to_string() == *id)
+            else { return fail(404, "not_found", "用户不存在") };
+            for k in ["displayName", "bio", "title", "timezone", "locale", "status"] {
+                if !body[k].is_null() { u[k] = body[k].clone(); }
+            }
+            if action == "role" {
+                if let Some(role) = body["role"].as_str() {
+                    if ["owner", "admin", "editor", "writer", "viewer"].contains(&role) {
+                        u["role"] = json!(role);
+                    }
+                }
+                if !body["allowedPostTypes"].is_null() {
+                    u["allowedPostTypes"] = body["allowedPostTypes"].clone();
+                }
+            }
+            let out = public_user(u);
+            audit(&mut db, &auth.actor, "user.update", id, action);
+            return ok(out);
+        }
+        ("POST", [p, id, action]) if p == "users" => {
+            if let Err(r) = auth.require("user:manage") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            match action.as_str() {
+                "revoke-sessions" => {
+                    db["sessions"] = json!(arr(&db, "sessions").into_iter()
+                        .filter(|x| x["userId"].to_string() != *id).collect::<Vec<_>>());
+                    return ok(json!({"ok": true}));
+                }
+                "send-password-reset" => {
+                    let token = rand_hex(24);
+                    if let Some(u) = db["users"].as_array_mut().unwrap()
+                        .iter_mut().find(|u| u["id"].to_string() == *id)
+                    {
+                        u["resetTokenHash"] = json!(sha256_hex(&token));
+                        u["resetExpiresAt"] = json!(now() + 3600);
+                    }
+                    return ok(json!({"ok": true, "devResetToken": token}));
+                }
+                "reset-mfa" => return ok(json!({"ok": true, "note": "MFA 后置，暂无绑定"})),
+                _ => return fail(404, "not_found", "操作不存在"),
+            }
+        }
+        ("GET", [p]) if p == "invitations" => {
+            if let Err(r) = auth.require("user:manage") { return r; }
+            let db = cms.db.lock().unwrap();
+            let items: Vec<Json> = arr(&db, "invitations").iter().map(|i| json!({
+                "id": i["id"], "email": i["email"], "role": i["role"],
+                "expiresAt": i["expiresAt"], "acceptedAt": i["acceptedAt"],
+                "createdAt": i["createdAt"]})).collect();
+            return ok(json!({"items": items}));
+        }
+        ("POST", [p]) if p == "invitations" => {
+            if let Err(r) = auth.require("user:manage") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            let token = rand_hex(24);
+            let id = next_id(&mut db);
+            let inv = json!({"id": id, "email": body["email"], "role": body["role"].as_str().unwrap_or("editor"),
+                "allowedPostTypes": body["allowedPostTypes"].clone(),
+                "tokenHash": sha256_hex(&token), "expiresAt": now() + 7 * 86400,
+                "acceptedAt": null, "createdAt": now()});
+            db["invitations"].as_array_mut().unwrap().push(inv);
+            audit(&mut db, &auth.actor, "invitation.create", body["email"].as_str().unwrap_or(""), "");
+            return created(json!({"id": id, "inviteToken": token,
+                "acceptUrl": format!("/accept-invite?token={token}")}));
+        }
+        ("DELETE", [p, id]) if p == "invitations" => {
+            if let Err(r) = auth.require("user:manage") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            db["invitations"] = json!(arr(&db, "invitations").into_iter()
+                .filter(|i| i["id"].to_string() != *id).collect::<Vec<_>>());
+            return ok(json!({"ok": true}));
+        }
+        ("GET", [p]) if p == "audit-logs" => {
+            if let Err(r) = auth.require("audit:read") { return r; }
+            let db = cms.db.lock().unwrap();
+            let mut items = arr(&db, "auditLogs");
+            if let Some(a) = query.get("action") {
+                items.retain(|x| x["action"].as_str().map(|s| s.contains(a.as_str())).unwrap_or(false));
+            }
+            items.reverse();
+            return ok(json!({"items": items.into_iter().take(200).collect::<Vec<_>>()}));
+        }
+        ("GET", [p, s]) if p == "audit-logs" && s == "export" => {
+            if let Err(r) = auth.require("audit:read") { return r; }
+            let db = cms.db.lock().unwrap();
+            let out = arr(&db, "auditLogs").iter()
+                .map(|x| x.to_string()).collect::<Vec<_>>().join("\n");
+            return text_resp("application/x-ndjson", out);
+        }
+        ("GET", [p, s]) if p == "system" && s == "runtime" => {
+            return ok(json!({
+                "version": "0.2.0", "kernel": "Laravel for Rust 0.4",
+                "pluginRuntime": "Lumen (sandbox process)",
+                "planes": ["admin", "agent", "delivery", "mcp"],
+                "storage": "json-file (DB 接入后置)",
+                "mediaStorage": "local dataUrl",
+                "auth": {"password": true, "mfa": false, "passkey": false, "oidc": false},
+                "collab": false
+            }));
+        }
+        ("GET", [p]) if p == "templates" => {
+            let items: Vec<Json> = builtin_templates().iter().map(|t| json!({
+                "slug": t["slug"], "kind": t["kind"], "name": t["name"],
+                "category": t["category"], "summary": t["summary"]})).collect();
+            return ok(json!({"items": items}));
+        }
+        ("GET", [p]) if p == "sites" => {
+            let db = cms.db.lock().unwrap();
+            let items: Vec<Json> = arr(&db, "sites").into_iter()
+                .filter(|s| s["deletedAt"].is_null()).collect();
+            return ok(json!({"items": items}));
+        }
+        ("GET", [p, s]) if p == "sites" && s == "trash" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let db = cms.db.lock().unwrap();
+            let items: Vec<Json> = arr(&db, "sites").into_iter()
+                .filter(|x| !x["deletedAt"].is_null()).collect();
+            return ok(json!({"items": items}));
+        }
+        ("POST", [p]) if p == "sites" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            let slug = slugify(body["slug"].as_str().unwrap_or(body["name"].as_str().unwrap_or("site")));
+            if arr(&db, "sites").iter().any(|s| s["slug"] == slug && s["deletedAt"].is_null()) {
+                return fail(409, "conflict", "站点 slug 已存在");
+            }
+            let id = next_id(&mut db);
+            let site = json!({"id": id, "slug": slug,
+                "name": body["name"].as_str().unwrap_or("新站点"),
+                "baseUrl": body["baseUrl"].as_str().unwrap_or(""),
+                "timezone": body["timezone"].as_str().unwrap_or("Asia/Shanghai"),
+                "defaultLocale": body["defaultLocale"].as_str().unwrap_or("zh-CN"),
+                "locales": body["locales"].clone(),
+                "instruction": body["instruction"].as_str().unwrap_or(""),
+                "agentWritesPaused": false, "deletedAt": null,
+                "visibility": default_visibility(), "createdAt": now()});
+            db["sites"].as_array_mut().unwrap().push(site.clone());
+            audit(&mut db, &auth.actor, "site.create", &slug, "");
+            return created(site);
+        }
+        _ => {}
+    }
+
+    // ---- 站点作用域 ----
+    if parts.len() >= 2 && parts[0] == "sites" {
+        return site_scoped(cms, method, &parts[1], &parts[2..], query, body, auth, idem).await;
+    }
+    fail(404, "not_found", "路由不存在")
+}
+
+async fn site_scoped(
+    cms: &Cms, method: &str, site_slug: &str, parts: &[String],
+    query: &HashMap<String, String>, body: &Json, auth: &Auth, idem: Option<&str>,
+) -> Resp {
+    {
+        let mut db = cms.db.lock().unwrap();
+        ensure_db(&mut db);
+        apply_schedules(&mut db);
+        if site_of(&db, site_slug).is_none()
+            && !(method == "POST" && parts == ["restore"])
+        {
+            return fail(404, "not_found", "站点不存在");
+        }
+    }
+    match (method, parts) {
+        ("GET", []) => {
+            let db = cms.db.lock().unwrap();
+            return ok(site_of(&db, site_slug).cloned().unwrap_or(Json::Null));
+        }
+        ("PATCH", []) => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            let Some(s) = db["sites"].as_array_mut().unwrap()
+                .iter_mut().find(|x| x["slug"] == site_slug)
+            else { return fail(404, "not_found", "站点不存在") };
+            for k in ["name", "baseUrl", "timezone", "defaultLocale", "locales", "instruction"] {
+                if !body[k].is_null() { s[k] = body[k].clone(); }
+            }
+            let out = s.clone();
+            audit(&mut db, &auth.actor, "site.update", site_slug, "");
+            return ok(out);
+        }
+        ("DELETE", []) => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            if query.get("permanent").map(|s| s.as_str()) == Some("true") {
+                db["sites"] = json!(arr(&db, "sites").into_iter()
+                    .filter(|x| x["slug"] != site_slug).collect::<Vec<_>>());
+                for key in ["postTypes", "components", "entries", "media", "redirects", "webhooks", "apiKeys"] {
+                    db[key] = json!(arr(&db, key).into_iter()
+                        .filter(|x| x["siteSlug"] != site_slug).collect::<Vec<_>>());
+                }
+            } else if let Some(s) = db["sites"].as_array_mut().unwrap()
+                .iter_mut().find(|x| x["slug"] == site_slug)
+            {
+                s["deletedAt"] = json!(now());
+            }
+            audit(&mut db, &auth.actor, "site.delete", site_slug, "");
+            return ok(json!({"ok": true}));
+        }
+        ("POST", [p]) if p == "restore" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            if let Some(s) = db["sites"].as_array_mut().unwrap()
+                .iter_mut().find(|x| x["slug"] == site_slug)
+            {
+                s["deletedAt"] = Json::Null;
+                return ok(s.clone());
+            }
+            return fail(404, "not_found", "站点不存在");
+        }
+        ("GET", [p]) if p == "visibility" => {
+            let db = cms.db.lock().unwrap();
+            return ok(site_of(&db, site_slug).map(|s| s["visibility"].clone()).unwrap_or(Json::Null));
+        }
+        ("PATCH", [p]) if p == "visibility" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            let Some(s) = db["sites"].as_array_mut().unwrap()
+                .iter_mut().find(|x| x["slug"] == site_slug)
+            else { return fail(404, "not_found", "站点不存在") };
+            // 深合并一层
+            if let Some(obj) = body.as_object() {
+                for (k, v) in obj {
+                    if v.is_object() && s["visibility"][k].is_object() {
+                        for (k2, v2) in v.as_object().unwrap() {
+                            s["visibility"][k][k2] = v2.clone();
+                        }
+                    } else {
+                        s["visibility"][k] = v.clone();
+                    }
+                }
+            }
+            let out = s["visibility"].clone();
+            audit(&mut db, &auth.actor, "visibility.update", site_slug, "");
+            return ok(out);
+        }
+        ("GET", [p, _v, name]) if p == "visibility" => {
+            let db = cms.db.lock().unwrap();
+            return match artifact(&db, site_slug, name) {
+                Some((ct, b)) => text_resp(&ct, b),
+                None => fail(404, "not_found", "产物不存在"),
+            };
+        }
+        ("POST", [p, action]) if p == "agent-writes" => {
+            if let Err(r) = auth.require("api_key:manage") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            if let Some(s) = db["sites"].as_array_mut().unwrap()
+                .iter_mut().find(|x| x["slug"] == site_slug)
+            {
+                s["agentWritesPaused"] = json!(action == "pause");
+            }
+            audit(&mut db, &auth.actor, &format!("agent-writes.{action}"), site_slug, "");
+            return ok(json!({"ok": true, "agentWritesPaused": action == "pause"}));
+        }
+        ("GET", [p]) if p == "export" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let db = cms.db.lock().unwrap();
+            let mut lines = vec![json!({"type": "header", "data": {
+                "format": "lumen-ndjson", "formatVersion": 1, "siteSlug": site_slug,
+                "exportedAt": now()}}).to_string()];
+            lines.push(json!({"type": "schema", "data": {
+                "components": arr(&db, "components").into_iter()
+                    .filter(|c| c["siteSlug"] == site_slug).collect::<Vec<_>>(),
+                "postTypes": arr(&db, "postTypes").into_iter()
+                    .filter(|c| c["siteSlug"] == site_slug).collect::<Vec<_>>()}}).to_string());
+            for e in arr(&db, "entries").iter().filter(|e| e["siteSlug"] == site_slug) {
+                lines.push(json!({"type": "entry", "data": e}).to_string());
+            }
+            for r in arr(&db, "redirects").iter().filter(|r| r["siteSlug"] == site_slug) {
+                lines.push(json!({"type": "redirect", "data": r}).to_string());
+            }
+            for m in arr(&db, "media").iter().filter(|m| m["siteSlug"] == site_slug) {
+                lines.push(json!({"type": "media", "data": m}).to_string());
+            }
+            return text_resp("application/x-ndjson", lines.join("\n"));
+        }
+        ("POST", [p]) if p == "import" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let dry = query.get("dryRun").map(|s| s.as_str()) == Some("true")
+                || body["dryRun"].as_bool().unwrap_or(false);
+            let ndjson = body["ndjson"].as_str().unwrap_or("");
+            let mut db = cms.db.lock().unwrap();
+            let mut counts = json!({"entries": 0, "redirects": 0, "media": 0, "schema": 0});
+            for line in ndjson.lines().filter(|l| !l.trim().is_empty()) {
+                let Ok(rec) = serde_json::from_str::<Json>(line) else { continue };
+                match rec["type"].as_str().unwrap_or("") {
+                    "schema" => {
+                        counts["schema"] = json!(counts["schema"].as_i64().unwrap() + 1);
+                        if !dry {
+                            apply_schema(&mut db, site_slug, &rec["data"], &auth.actor);
+                        }
+                    }
+                    "entry" => {
+                        counts["entries"] = json!(counts["entries"].as_i64().unwrap() + 1);
+                        if !dry {
+                            let mut e = rec["data"].clone();
+                            e["siteSlug"] = json!(site_slug);
+                            let exists = arr(&db, "entries").iter().any(|x|
+                                x["siteSlug"] == site_slug && x["postType"] == e["postType"]
+                                && x["slug"] == e["slug"] && x["locale"] == e["locale"]);
+                            if !exists {
+                                e["id"] = json!(next_id(&mut db));
+                                db["entries"].as_array_mut().unwrap().push(e);
+                            }
+                        }
+                    }
+                    "redirect" => {
+                        counts["redirects"] = json!(counts["redirects"].as_i64().unwrap() + 1);
+                        if !dry {
+                            let mut r = rec["data"].clone();
+                            r["siteSlug"] = json!(site_slug);
+                            r["id"] = json!(next_id(&mut db));
+                            db["redirects"].as_array_mut().unwrap().push(r);
+                        }
+                    }
+                    "media" => {
+                        counts["media"] = json!(counts["media"].as_i64().unwrap() + 1);
+                        if !dry {
+                            let mut m = rec["data"].clone();
+                            m["siteSlug"] = json!(site_slug);
+                            m["id"] = json!(next_id(&mut db));
+                            db["media"].as_array_mut().unwrap().push(m);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            audit(&mut db, &auth.actor, "site.import", site_slug,
+                  &format!("dryRun={dry} {counts}"));
+            return ok(json!({"ok": true, "dryRun": dry, "counts": counts}));
+        }
+        ("GET", [p]) if p == "schema" => {
+            if let Err(r) = auth.require("schema:read") { return r; }
+            let db = cms.db.lock().unwrap();
+            return ok(json!({
+                "siteSlug": site_slug,
+                "postTypes": arr(&db, "postTypes").into_iter()
+                    .filter(|x| x["siteSlug"] == site_slug).collect::<Vec<_>>(),
+                "components": arr(&db, "components").into_iter()
+                    .filter(|x| x["siteSlug"] == site_slug).collect::<Vec<_>>(),
+                "fieldTypes": FIELD_TYPES,
+                "instructionCoverage": instruction_coverage(&db, site_slug),
+            }));
+        }
+        ("POST", [p, s]) if p == "schema" && s == "apply" => {
+            if let Err(r) = auth.require("schema:manage") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            return ok(apply_schema(&mut db, site_slug, body, &auth.actor));
+        }
+        ("GET", [p]) if p == "codegen" => {
+            if let Err(r) = auth.require("schema:read") { return r; }
+            let db = cms.db.lock().unwrap();
+            return text_resp("text/typescript", codegen_ts(&db, site_slug));
+        }
+        ("POST", [p, slug, s]) if p == "templates" && s == "install" => {
+            if let Err(r) = auth.require("schema:manage") { return r; }
+            let Some(tpl) = builtin_templates().into_iter().find(|t| t["slug"] == *slug)
+            else { return fail(404, "not_found", "模板不存在") };
+            let mut db = cms.db.lock().unwrap();
+            let applied = apply_schema(&mut db, site_slug, &tpl["schema"], &auth.actor);
+            let mut seeded = 0;
+            for seed in tpl["seed"].as_array().cloned().unwrap_or_default() {
+                let exists = arr(&db, "entries").iter().any(|e|
+                    e["siteSlug"] == site_slug && e["postType"] == seed["postType"]
+                    && e["slug"] == seed["slug"]);
+                if !exists {
+                    let id = next_id(&mut db);
+                    let status = seed["status"].as_str().unwrap_or("draft");
+                    db["entries"].as_array_mut().unwrap().push(json!({
+                        "id": id, "siteSlug": site_slug, "postType": seed["postType"],
+                        "slug": seed["slug"], "locale": "zh-CN", "status": status,
+                        "draftData": seed["data"],
+                        "publishedData": if status == "published" { seed["data"].clone() } else { Json::Null },
+                        "version": 1, "authorId": null, "createdAt": now(), "updatedAt": now(),
+                        "publishedAt": if status == "published" { json!(now()) } else { Json::Null },
+                        "scheduledAt": null, "unpublishAt": null, "trashedAt": null, "versions": []}));
+                    seeded += 1;
+                }
+            }
+            audit(&mut db, &auth.actor, "template.install", slug, "");
+            return ok(json!({"ok": true, "applied": applied, "seeded": seeded}));
+        }
+        _ => {}
+    }
+
+    // 通用集合 CRUD：components / post-types / redirects / webhooks / api-keys
+    if let Some(resp) = collection_crud(cms, method, site_slug, parts, query, body, auth) {
+        return resp;
+    }
+    match parts {
+        [p, pt, rest @ ..] if p == "collections" => {
+            return entries_api(cms, method, site_slug, pt, rest, query, body, auth, idem).await;
+        }
+        [p, slug] if p == "singletons" => {
+            return singleton_api(cms, method, site_slug, slug, body, auth).await;
+        }
+        [p, rest @ ..] if p == "media" => {
+            return media_api(cms, method, site_slug, rest, query, body, auth);
+        }
+        [p, key] if p == "operations" => {
+            let db = cms.db.lock().unwrap();
+            let op = db["operations"][key].clone();
+            if op.is_null() {
+                return fail(404, "not_found", "幂等回执不存在");
+            }
+            return ok(op);
+        }
+        _ => {}
+    }
+    fail(404, "not_found", "路由不存在")
+}
+
+fn collection_crud(
+    cms: &Cms, method: &str, site: &str, parts: &[String],
+    _query: &HashMap<String, String>, body: &Json, auth: &Auth,
+) -> Option<Resp> {
+    let (key, cap_read, cap_write) = match parts.first().map(|s| s.as_str()) {
+        Some("components") => ("components", "schema:read", "schema:manage"),
+        Some("post-types") => ("postTypes", "schema:read", "schema:manage"),
+        Some("redirects") => ("redirects", "site:manage", "site:manage"),
+        Some("webhooks") => ("webhooks", "site:manage", "site:manage"),
+        Some("api-keys") => ("apiKeys", "api_key:manage", "api_key:manage"),
+        _ => return None,
+    };
+    let mut db = cms.db.lock().unwrap();
+    let id_of = |x: &Json| -> String {
+        if key == "components" || key == "postTypes" {
+            x["slug"].as_str().unwrap_or("").to_string()
+        } else {
+            x["id"].to_string()
+        }
+    };
+    match (method, parts) {
+        ("GET", [_]) => {
+            if let Err(r) = auth.require(cap_read) { return Some(r); }
+            let items: Vec<Json> = arr(&db, key).into_iter()
+                .filter(|x| x["siteSlug"] == site)
+                .map(|mut x| {
+                    if key == "apiKeys" { x.as_object_mut().unwrap().remove("secretHash"); }
+                    if key == "webhooks" { x.as_object_mut().unwrap().remove("secretHash"); }
+                    x
+                }).collect();
+            Some(ok(json!({"items": items})))
+        }
+        ("POST", [_]) => {
+            if let Err(r) = auth.require(cap_write) { return Some(r); }
+            let mut item = body.clone();
+            item["siteSlug"] = json!(site);
+            item["id"] = json!(next_id(&mut db));
+            item["createdAt"] = json!(now());
+            let mut secret = Json::Null;
+            if key == "apiKeys" {
+                let preset = body["preset"].as_str().unwrap_or("public_read");
+                let raw = format!("lumen_{}_{}", preset, rand_hex(24));
+                item["prefix"] = json!(raw.chars().take(18).collect::<String>());
+                item["secretHash"] = json!(sha256_hex(&raw));
+                item["scopes"] = json!(preset_scopes(preset));
+                item["preset"] = json!(preset);
+                item["revokedAt"] = Json::Null;
+                item["lastUsedAt"] = Json::Null;
+                secret = json!(raw);
+            }
+            if key == "webhooks" {
+                let raw = rand_hex(24);
+                item["secretHash"] = json!(sha256_hex(&raw));
+                item["deliveries"] = json!([]);
+                if item["enabled"].is_null() { item["enabled"] = json!(true); }
+                secret = json!(raw);
+            }
+            if key == "redirects" && item["statusCode"].is_null() {
+                item["statusCode"] = json!(301);
+                item["hits"] = json!(0);
+            }
+            if (key == "components" || key == "postTypes")
+                && arr(&db, key).iter().any(|x| x["siteSlug"] == site && x["slug"] == item["slug"])
+            {
+                return Some(fail(409, "conflict", "slug 已存在"));
+            }
+            if key == "postTypes" {
+                // schema 版本快照
+                let snap = item.clone();
+                db["schemaVersions"].as_array_mut().unwrap().push(json!({
+                    "siteSlug": site, "postType": item["slug"], "at": now(),
+                    "actor": auth.actor, "fingerprint": sha256_hex(&snap.to_string()),
+                    "snapshot": snap}));
+            }
+            db[key].as_array_mut().unwrap().push(item.clone());
+            audit(&mut db, &auth.actor, &format!("{key}.create"), &id_of(&item), "");
+            let mut out = item;
+            out.as_object_mut().unwrap().remove("secretHash");
+            if !secret.is_null() {
+                out["secret"] = secret;
+            }
+            Some(created(out))
+        }
+        ("GET", [_, id]) => {
+            if let Err(r) = auth.require(cap_read) { return Some(r); }
+            match arr(&db, key).into_iter()
+                .find(|x| x["siteSlug"] == site && id_of(x) == *id)
+            {
+                Some(mut x) => {
+                    x.as_object_mut().unwrap().remove("secretHash");
+                    Some(ok(x))
+                }
+                None => Some(fail(404, "not_found", "不存在")),
+            }
+        }
+        ("GET", [_, id, sub]) if key == "postTypes" && sub == "schema-versions" => {
+            if let Err(r) = auth.require(cap_read) { return Some(r); }
+            let items: Vec<Json> = arr(&db, "schemaVersions").into_iter()
+                .filter(|x| x["siteSlug"] == site && x["postType"] == *id).collect();
+            Some(ok(json!({"items": items})))
+        }
+        ("PATCH", [_, id]) => {
+            if let Err(r) = auth.require(cap_write) { return Some(r); }
+            let Some(stored) = db[key].as_array_mut().unwrap()
+                .iter_mut().find(|x| x["siteSlug"] == site && id_of(x) == *id)
+            else { return Some(fail(404, "not_found", "不存在")) };
+            if let Some(obj) = body.as_object() {
+                for (k, v) in obj {
+                    if k != "id" && k != "siteSlug" {
+                        stored[k] = v.clone();
+                    }
+                }
+            }
+            let out = stored.clone();
+            if key == "postTypes" {
+                db["schemaVersions"].as_array_mut().unwrap().push(json!({
+                    "siteSlug": site, "postType": id, "at": now(),
+                    "actor": auth.actor, "fingerprint": sha256_hex(&out.to_string()),
+                    "snapshot": out.clone()}));
+            }
+            audit(&mut db, &auth.actor, &format!("{key}.update"), id, "");
+            Some(ok(out))
+        }
+        ("DELETE", [_, id]) => {
+            if let Err(r) = auth.require(cap_write) { return Some(r); }
+            if key == "apiKeys" {
+                if let Some(stored) = db[key].as_array_mut().unwrap()
+                    .iter_mut().find(|x| x["siteSlug"] == site && id_of(x) == *id)
+                {
+                    stored["revokedAt"] = json!(now());
+                }
+            } else {
+                db[key] = json!(arr(&db, key).into_iter()
+                    .filter(|x| !(x["siteSlug"] == site && id_of(x) == *id))
+                    .collect::<Vec<_>>());
+            }
+            audit(&mut db, &auth.actor, &format!("{key}.delete"), id, "");
+            Some(ok(json!({"ok": true})))
+        }
+        ("POST", [_, id, sub]) if key == "webhooks" && sub == "test" => {
+            if let Err(r) = auth.require(cap_write) { return Some(r); }
+            let payload = json!({"test": true, "webhookId": id});
+            // 直接对该 webhook 投递
+            let hook = arr(&db, "webhooks").into_iter()
+                .find(|w| w["siteSlug"] == site && w["id"].to_string() == *id);
+            match hook {
+                Some(h) => {
+                    let url = h["url"].as_str().unwrap_or("").to_string();
+                    let (status, detail) = http_post(&url,
+                        &json!({"event": "webhook.test", "data": payload}).to_string());
+                    let did = next_id(&mut db);
+                    if let Some(stored) = db["webhooks"].as_array_mut().unwrap()
+                        .iter_mut().find(|w| w["id"] == h["id"])
+                    {
+                        stored["deliveries"].as_array_mut().unwrap().push(json!({
+                            "id": did, "event": "webhook.test", "status": status,
+                            "detail": detail, "at": now(), "attempts": 1, "payload": payload}));
+                    }
+                    Some(ok(json!({"ok": true, "status": status, "detail": detail})))
+                }
+                None => Some(fail(404, "not_found", "webhook 不存在")),
+            }
+        }
+        ("GET", [_, id, sub]) if key == "webhooks" && sub == "deliveries" => {
+            if let Err(r) = auth.require(cap_read) { return Some(r); }
+            let hook = arr(&db, "webhooks").into_iter()
+                .find(|w| w["siteSlug"] == site && w["id"].to_string() == *id);
+            match hook {
+                Some(h) => Some(ok(json!({"items": h["deliveries"]}))),
+                None => Some(fail(404, "not_found", "webhook 不存在")),
+            }
+        }
+        ("POST", [_, id, sub, did, replay])
+            if key == "webhooks" && sub == "deliveries" && replay == "replay" =>
+        {
+            if let Err(r) = auth.require(cap_write) { return Some(r); }
+            let hook = arr(&db, "webhooks").into_iter()
+                .find(|w| w["siteSlug"] == site && w["id"].to_string() == *id);
+            match hook {
+                Some(h) => {
+                    let delivery = h["deliveries"].as_array().cloned().unwrap_or_default()
+                        .into_iter().find(|d| d["id"].to_string() == *did);
+                    let url = h["url"].as_str().unwrap_or("").to_string();
+                    let payload = delivery.map(|d| d["payload"].clone()).unwrap_or(json!({}));
+                    let (status, detail) = http_post(&url,
+                        &json!({"event": "replay", "data": payload}).to_string());
+                    let nid = next_id(&mut db);
+                    if let Some(stored) = db["webhooks"].as_array_mut().unwrap()
+                        .iter_mut().find(|w| w["id"] == h["id"])
+                    {
+                        stored["deliveries"].as_array_mut().unwrap().push(json!({
+                            "id": nid, "event": "replay", "status": status,
+                            "detail": detail, "at": now(), "attempts": 1, "payload": payload}));
+                    }
+                    Some(ok(json!({"ok": true, "status": status})))
+                }
+                None => Some(fail(404, "not_found", "webhook 不存在")),
+            }
+        }
+        _ => None,
+    }
+}
+
+fn find_entry(db: &Json, site: &str, pt: &str, id_or_slug: &str) -> Option<Json> {
+    arr(db, "entries").into_iter().find(|e| {
+        e["siteSlug"] == site && e["postType"] == pt
+            && (e["id"].to_string() == id_or_slug || e["slug"].as_str() == Some(id_or_slug))
+    })
+}
+
+async fn entries_api(
+    cms: &Cms, method: &str, site: &str, pt_slug: &str, parts: &[String],
+    query: &HashMap<String, String>, body: &Json, auth: &Auth, idem: Option<&str>,
+) -> Resp {
+    // 幂等回放
+    if method == "POST" {
+        if let Some(key) = idem {
+            let db = cms.db.lock().unwrap();
+            let op = db["operations"][key].clone();
+            if !op.is_null() && op["actor"] == auth.actor {
+                return ok(op["result"].clone());
+            }
+        }
+    }
+    let pt = {
+        let db = cms.db.lock().unwrap();
+        post_type(&db, site, pt_slug).cloned()
+    };
+    let Some(pt) = pt else {
+        return fail(404, "not_found", "内容类型不存在");
+    };
+    match (method, parts) {
+        ("GET", [p]) if p == "entries" => {
+            if let Err(r) = auth.require("entry:read") { return r; }
+            let db = cms.db.lock().unwrap();
+            let status = query.get("status").cloned();
+            let q = query.get("q").cloned().unwrap_or_default().to_lowercase();
+            let locale = query.get("locale").cloned();
+            let mut items: Vec<Json> = arr(&db, "entries").into_iter()
+                .filter(|e| e["siteSlug"] == site && e["postType"] == pt_slug)
+                .filter(|e| status.is_none()
+                    || status.as_deref() == Some("all") && e["status"] != "trashed"
+                    || e["status"].as_str() == status.as_deref())
+                .filter(|e| locale.is_none() || e["locale"].as_str() == locale.as_deref())
+                .filter(|e| q.is_empty() || e["draftData"].to_string().to_lowercase().contains(&q))
+                .collect();
+            // filter[field]=value
+            for (k, v) in query {
+                if let Some(field) = k.strip_prefix("filter[").and_then(|s| s.strip_suffix(']')) {
+                    items.retain(|e| e["draftData"][field].as_str() == Some(v.as_str())
+                        || e["draftData"][field].to_string() == *v);
+                }
+            }
+            let sort = query.get("sort").map(|s| s.as_str()).unwrap_or("-updatedAt");
+            if let Some(field) = sort.strip_prefix('-') {
+                items.sort_by(|a, b| {
+                    let (x, y) = if field == "updatedAt" || field == "createdAt" {
+                        (a[field].as_i64().unwrap_or(0), b[field].as_i64().unwrap_or(0))
+                    } else {
+                        (0, 0)
+                    };
+                    y.cmp(&x)
+                });
+            }
+            let total = items.len();
+            let limit: usize = query.get("limit").and_then(|s| s.parse().ok()).unwrap_or(50).min(200);
+            ok(json!({"items": items.into_iter().take(limit)
+                        .map(|e| entry_view(&e, Some(&pt))).collect::<Vec<_>>(),
+                      "total": total}))
+        }
+        ("POST", [p]) if p == "entries" => {
+            if let Err(r) = auth.require("entry:create") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            let data = if body["data"].is_object() { body["data"].clone() } else { body.clone() };
+            let issues = validate_entry(&db, &pt, &data, false, None);
+            if !issues.is_empty() {
+                return fail_issues(issues);
+            }
+            let title = data[pt["slugSourceField"].as_str().unwrap_or("title")].as_str()
+                .or(data["title"].as_str()).or(data["name"].as_str()).unwrap_or("entry");
+            let slug = body["slug"].as_str().map(|s| slugify(s))
+                .or(data["slug"].as_str().map(slugify))
+                .unwrap_or_else(|| slugify(title));
+            let id = next_id(&mut db);
+            let entry = json!({
+                "id": id, "siteSlug": site, "postType": pt_slug, "slug": slug,
+                "locale": body["locale"].as_str().unwrap_or("zh-CN"),
+                "status": "draft", "draftData": data, "publishedData": null,
+                "version": 1,
+                "authorId": auth.user.as_ref().map(|u| u["id"].clone()).unwrap_or(Json::Null),
+                "createdAt": now(), "updatedAt": now(), "publishedAt": null,
+                "scheduledAt": null, "unpublishAt": null, "trashedAt": null,
+                "versions": []});
+            let mut entry = entry;
+            push_version(&mut entry, &auth.actor, "创建");
+            db["entries"].as_array_mut().unwrap().push(entry.clone());
+            audit(&mut db, &auth.actor, "entry.create", &format!("{pt_slug}/{id}"), "");
+            fire_webhooks(&mut db, site, "entry.created", &entry_view(&entry, Some(&pt)));
+            let result = entry_view(&entry, Some(&pt));
+            if let Some(key) = idem {
+                db["operations"][key] = json!({"actor": auth.actor, "result": result, "at": now()});
+            }
+            created(result)
+        }
+        ("POST", [p]) if p == "batch" => {
+            if let Err(r) = auth.require("entry:edit_all") { return r; }
+            let action = body["action"].as_str().unwrap_or("");
+            let ids: Vec<i64> = body["ids"].as_array().cloned().unwrap_or_default()
+                .iter().filter_map(|v| v.as_i64()).collect();
+            let mut results = Vec::new();
+            for id in ids {
+                let resp = entry_transition(cms, site, pt_slug, &id.to_string(), action, body, auth).await;
+                results.push(json!({"id": id, "ok": resp.status < 300,
+                                    "error": resp.body["error"]["message"]}));
+            }
+            ok(json!({"results": results}))
+        }
+        ("GET", [p, field_key, s]) if p == "fields" && s == "options" => {
+            if let Err(r) = auth.require("entry:read") { return r; }
+            let db = cms.db.lock().unwrap();
+            let field = pt["fields"].as_array().cloned().unwrap_or_default()
+                .into_iter().find(|f| f["key"] == *field_key);
+            let targets: Vec<String> = field.as_ref()
+                .and_then(|f| f["constraints"]["targets"].as_array().cloned())
+                .unwrap_or_default().iter()
+                .filter_map(|t| t.as_str().map(|s| s.to_string())).collect();
+            let q = query.get("q").cloned().unwrap_or_default().to_lowercase();
+            let items: Vec<Json> = arr(&db, "entries").into_iter()
+                .filter(|e| e["siteSlug"] == site && e["status"] != "trashed"
+                    && (targets.is_empty() || targets.contains(&e["postType"].as_str().unwrap_or("").to_string())))
+                .filter(|e| q.is_empty() || e["draftData"].to_string().to_lowercase().contains(&q))
+                .take(50)
+                .map(|e| {
+                    let t = post_type(&db, site, e["postType"].as_str().unwrap_or(""));
+                    json!({"id": e["id"], "postType": e["postType"], "slug": e["slug"],
+                           "label": entry_view(&e, t)["title"]})
+                }).collect();
+            ok(json!({"items": items}))
+        }
+        ("GET", [p, id]) if p == "entries" => {
+            if let Err(r) = auth.require("entry:read") { return r; }
+            let db = cms.db.lock().unwrap();
+            match find_entry(&db, site, pt_slug, id) {
+                Some(e) => ok(entry_view(&e, Some(&pt))),
+                None => fail(404, "not_found", "条目不存在"),
+            }
+        }
+        ("PATCH", [p, id]) if p == "entries" => {
+            let mut db = cms.db.lock().unwrap();
+            let Some(existing) = find_entry(&db, site, pt_slug, id) else {
+                return fail(404, "not_found", "条目不存在");
+            };
+            // 权限：edit_all 或 edit_own
+            let own = auth.user.as_ref().map(|u| u["id"] == existing["authorId"]).unwrap_or(false);
+            if !auth.has("entry:edit_all") && !(auth.has("entry:edit_own") && own) {
+                return fail(403, "forbidden", "无编辑权限（writer 只能改自己的）");
+            }
+            if let Some(expected) = body["expectedVersion"].as_i64() {
+                if expected != existing["version"].as_i64().unwrap_or(1) {
+                    return fail(409, "version_conflict", "版本冲突，请刷新后重试");
+                }
+            }
+            let mut data = existing["draftData"].clone();
+            let patch = if body["data"].is_object() { &body["data"] } else { body };
+            if let Some(obj) = patch.as_object() {
+                for (k, v) in obj {
+                    if ["expectedVersion", "slug", "locale", "message"].contains(&k.as_str()) {
+                        continue;
+                    }
+                    if v.is_null() {
+                        data.as_object_mut().unwrap().remove(k);
+                    } else {
+                        data[k] = v.clone();
+                    }
+                }
+            }
+            let issues = validate_entry(&db, &pt, &data, false, existing["id"].as_i64());
+            if !issues.is_empty() {
+                return fail_issues(issues);
+            }
+            let eid = existing["id"].clone();
+            let old_slug = existing["slug"].as_str().unwrap_or("").to_string();
+            let was_published = existing["status"] == "published";
+            let new_slug = body["slug"].as_str().map(slugify);
+            let Some(stored) = db["entries"].as_array_mut().unwrap()
+                .iter_mut().find(|e| e["id"] == eid)
+            else { return fail(404, "not_found", "条目不存在") };
+            stored["draftData"] = data;
+            if let Some(ns) = &new_slug {
+                stored["slug"] = json!(ns);
+            }
+            if stored["status"] == "trashed" {
+                // 回收站内编辑保持 trashed
+            } else if stored["status"] == "archived" {
+                stored["status"] = json!("draft");
+            }
+            stored["version"] = json!(stored["version"].as_i64().unwrap_or(1) + 1);
+            stored["updatedAt"] = json!(now());
+            push_version(stored, &auth.actor, body["message"].as_str().unwrap_or("更新草稿"));
+            let out = entry_view(stored, Some(&pt));
+            if was_published {
+                if let Some(ns) = &new_slug {
+                    if *ns != old_slug {
+                        let tpl = pt["urlTemplate"].as_str().unwrap_or("");
+                        let from = if tpl.is_empty() { format!("/{pt_slug}/{old_slug}") }
+                            else { tpl.replace("{slug}", &old_slug) };
+                        let to = if tpl.is_empty() { format!("/{pt_slug}/{ns}") }
+                            else { tpl.replace("{slug}", ns) };
+                        let rid = next_id(&mut db);
+                        db["redirects"].as_array_mut().unwrap().push(json!({
+                            "id": rid, "siteSlug": site, "fromPath": from, "toPath": to,
+                            "statusCode": 301, "hits": 0, "createdAt": now()}));
+                    }
+                }
+            }
+            audit(&mut db, &auth.actor, "entry.update", &format!("{pt_slug}/{eid}"), "");
+            fire_webhooks(&mut db, site, "entry.updated", &out);
+            ok(out)
+        }
+        ("DELETE", [p, id]) if p == "entries" => {
+            if let Err(r) = auth.require("entry:delete") { return r; }
+            let purge = query.get("purge").map(|s| s.as_str()) == Some("true")
+                || body["purge"].as_bool().unwrap_or(false);
+            let mut db = cms.db.lock().unwrap();
+            let Some(existing) = find_entry(&db, site, pt_slug, id) else {
+                return fail(404, "not_found", "条目不存在");
+            };
+            let eid = existing["id"].clone();
+            if purge {
+                // 引用保护
+                let referenced = arr(&db, "entries").iter().any(|e| {
+                    e["id"] != eid && e["draftData"].to_string()
+                        .contains(&format!("\"{}\"", eid.as_i64().unwrap_or(-1)))
+                        && e["status"] != "trashed"
+                });
+                if referenced && !body["force"].as_bool().unwrap_or(false) {
+                    return fail(409, "reference_in_use", "条目被其他内容引用，需 force 才能永久删除");
+                }
+                db["entries"] = json!(arr(&db, "entries").into_iter()
+                    .filter(|e| e["id"] != eid).collect::<Vec<_>>());
+                audit(&mut db, &auth.actor, "entry.purge", &format!("{pt_slug}/{eid}"), "");
+                fire_webhooks(&mut db, site, "entry.purged", &json!({"id": eid}));
+            } else {
+                if let Some(stored) = db["entries"].as_array_mut().unwrap()
+                    .iter_mut().find(|e| e["id"] == eid)
+                {
+                    stored["status"] = json!("trashed");
+                    stored["trashedAt"] = json!(now());
+                    stored["version"] = json!(stored["version"].as_i64().unwrap_or(1) + 1);
+                    push_version(stored, &auth.actor, "移入回收站");
+                }
+                audit(&mut db, &auth.actor, "entry.trash", &format!("{pt_slug}/{eid}"), "");
+                fire_webhooks(&mut db, site, "entry.trashed", &json!({"id": eid}));
+            }
+            ok(json!({"ok": true}))
+        }
+        ("POST", [p, id, action]) if p == "entries" => {
+            entry_transition(cms, site, pt_slug, id, action, body, auth).await
+        }
+        ("GET", [p, id, s]) if p == "entries" && s == "versions" => {
+            if let Err(r) = auth.require("entry:read") { return r; }
+            let db = cms.db.lock().unwrap();
+            match find_entry(&db, site, pt_slug, id) {
+                Some(e) => {
+                    let mut vs = e["versions"].as_array().cloned().unwrap_or_default();
+                    vs.reverse();
+                    ok(json!({"items": vs}))
+                }
+                None => fail(404, "not_found", "条目不存在"),
+            }
+        }
+        ("GET", [p, id, s, from, d, to]) if p == "entries" && s == "versions" && d == "diff" => {
+            if let Err(r) = auth.require("entry:read") { return r; }
+            let db = cms.db.lock().unwrap();
+            let Some(e) = find_entry(&db, site, pt_slug, id) else {
+                return fail(404, "not_found", "条目不存在");
+            };
+            let get_v = |v: &str| e["versions"].as_array().cloned().unwrap_or_default()
+                .into_iter().find(|x| x["version"].to_string() == v)
+                .map(|x| x["data"].clone()).unwrap_or(Json::Null);
+            let (a, b) = (get_v(from), get_v(to));
+            let mut changes = Vec::new();
+            let mut keys: std::collections::HashSet<String> = a.as_object()
+                .map(|o| o.keys().cloned().collect()).unwrap_or_default();
+            if let Some(o) = b.as_object() {
+                keys.extend(o.keys().cloned());
+            }
+            for k in keys {
+                if a[&k] != b[&k] {
+                    changes.push(json!({"field": k, "from": a[&k], "to": b[&k]}));
+                }
+            }
+            ok(json!({"from": from, "to": to, "changes": changes}))
+        }
+        ("POST", [p, id, s, version, r]) if p == "entries" && s == "versions" && r == "restore" => {
+            if let Err(r2) = auth.require("entry:edit_all") { return r2; }
+            let mut db = cms.db.lock().unwrap();
+            let Some(existing) = find_entry(&db, site, pt_slug, id) else {
+                return fail(404, "not_found", "条目不存在");
+            };
+            let snap = existing["versions"].as_array().cloned().unwrap_or_default()
+                .into_iter().find(|x| x["version"].to_string() == *version);
+            let Some(snap) = snap else {
+                return fail(404, "not_found", "版本不存在");
+            };
+            let eid = existing["id"].clone();
+            let Some(stored) = db["entries"].as_array_mut().unwrap()
+                .iter_mut().find(|e| e["id"] == eid)
+            else { return fail(404, "not_found", "条目不存在") };
+            stored["draftData"] = snap["data"].clone();
+            stored["version"] = json!(stored["version"].as_i64().unwrap_or(1) + 1);
+            stored["updatedAt"] = json!(now());
+            push_version(stored, &auth.actor, &format!("恢复到版本 {version}"));
+            let out = entry_view(stored, Some(&pt));
+            audit(&mut db, &auth.actor, "entry.version.restore",
+                  &format!("{pt_slug}/{eid}"), version);
+            ok(out)
+        }
+        _ => fail(404, "not_found", "路由不存在"),
+    }
+}
+
+async fn entry_transition(
+    cms: &Cms, site: &str, pt_slug: &str, id: &str, action: &str,
+    body: &Json, auth: &Auth,
+) -> Resp {
+    let (pt, existing) = {
+        let db = cms.db.lock().unwrap();
+        (post_type(&db, site, pt_slug).cloned(), find_entry(&db, site, pt_slug, id))
+    };
+    let (Some(pt), Some(existing)) = (pt, existing) else {
+        return fail(404, "not_found", "条目或类型不存在");
+    };
+    let eid = existing["id"].clone();
+    match action {
+        "publish" | "schedule" => {
+            if let Err(r) = auth.require("entry:publish") { return r; }
+            {
+                let db = cms.db.lock().unwrap();
+                let issues = validate_entry(&db, &pt, &existing["draftData"], true,
+                                            eid.as_i64());
+                if !issues.is_empty() {
+                    return fail_issues(issues);
+                }
+            }
+            // 插件发布钩子（SEO 评分等 waterfall）
+            let mut payload = flatten(&existing);
+            payload["_role"] = json!(auth.role);
+            let checked = match cms.kernel.dispatch("entry.beforePublish", payload).await {
+                Ok(v) => v,
+                Err(e) => return fail(422, "hook_rejected", &e),
+            };
+            let out = {
+            let mut db = cms.db.lock().unwrap();
+            let Some(stored) = db["entries"].as_array_mut().unwrap()
+                .iter_mut().find(|e| e["id"] == eid)
+            else { return fail(404, "not_found", "条目不存在") };
+            // 钩子写回的字段（如 seoScore）同步进 draftData
+            if let Some(obj) = checked.as_object() {
+                for (k, v) in obj {
+                    if !["id", "type", "status", "slug", "rev", "_role", "title"].contains(&k.as_str())
+                        || stored["draftData"][k] != *v && k == "title"
+                    {
+                        if k != "_role" {
+                            stored["draftData"][k] = v.clone();
+                        }
+                    }
+                }
+            }
+            if action == "schedule" {
+                stored["status"] = json!("scheduled");
+                stored["scheduledAt"] = body["scheduledAt"].clone();
+                stored["unpublishAt"] = body["unpublishAt"].clone();
+            } else {
+                stored["status"] = json!("published");
+                stored["publishedData"] = stored["draftData"].clone();
+                stored["publishedAt"] = json!(now());
+                stored["unpublishAt"] = body["unpublishAt"].clone();
+            }
+            stored["version"] = json!(stored["version"].as_i64().unwrap_or(1) + 1);
+            stored["updatedAt"] = json!(now());
+            push_version(stored, &auth.actor,
+                         if action == "publish" { "发布" } else { "定时发布" });
+            let out = entry_view(stored, Some(&pt));
+            audit(&mut db, &auth.actor, &format!("entry.{action}"),
+                  &format!("{pt_slug}/{eid}"), "");
+            fire_webhooks(&mut db, site,
+                          if action == "publish" { "entry.published" } else { "entry.scheduled" },
+                          &out);
+            out
+            };
+            let _ = cms.kernel.dispatch("entry.afterPublish", out.clone()).await;
+            ok(out)
+        }
+        "unpublish" | "archive" | "restore" => {
+            if let Err(r) = auth.require("entry:edit_all") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            let Some(stored) = db["entries"].as_array_mut().unwrap()
+                .iter_mut().find(|e| e["id"] == eid)
+            else { return fail(404, "not_found", "条目不存在") };
+            stored["status"] = json!(match action {
+                "unpublish" => "draft",
+                "archive" => "archived",
+                _ => "draft",
+            });
+            if action == "restore" {
+                stored["trashedAt"] = Json::Null;
+            }
+            stored["version"] = json!(stored["version"].as_i64().unwrap_or(1) + 1);
+            stored["updatedAt"] = json!(now());
+            push_version(stored, &auth.actor, action);
+            let out = entry_view(stored, Some(&pt));
+            audit(&mut db, &auth.actor, &format!("entry.{action}"),
+                  &format!("{pt_slug}/{eid}"), "");
+            fire_webhooks(&mut db, site, &format!("entry.{}",
+                match action { "unpublish" => "unpublished", "archive" => "archived", _ => "restored" }),
+                &out);
+            ok(out)
+        }
+        "preview-token" => {
+            if let Err(r) = auth.require("entry:read") { return r; }
+            let token = rand_hex(24);
+            let mut db = cms.db.lock().unwrap();
+            if let Some(stored) = db["entries"].as_array_mut().unwrap()
+                .iter_mut().find(|e| e["id"] == eid)
+            {
+                stored["previewTokenHash"] = json!(sha256_hex(&token));
+                stored["previewExpiresAt"] = json!(now() + 3600);
+            }
+            ok(json!({"token": token, "expiresIn": 3600,
+                      "previewUrl": format!("/delivery/v1/{pt_slug}/{}?preview={token}",
+                                            existing["slug"].as_str().unwrap_or(""))}))
+        }
+        _ => fail(404, "not_found", "操作不存在"),
+    }
+}
+
+async fn singleton_api(
+    cms: &Cms, method: &str, site: &str, slug: &str, body: &Json, auth: &Auth,
+) -> Resp {
+    let pt = {
+        let db = cms.db.lock().unwrap();
+        post_type(&db, site, slug).cloned()
+    };
+    let Some(pt) = pt else {
+        return fail(404, "not_found", "单例类型不存在");
+    };
+    match method {
+        "GET" => {
+            if let Err(r) = auth.require("entry:read") { return r; }
+            let db = cms.db.lock().unwrap();
+            match arr(&db, "entries").iter()
+                .find(|e| e["siteSlug"] == site && e["postType"] == slug)
+            {
+                Some(e) => ok(entry_view(e, Some(&pt))),
+                None => ok(json!({"postType": slug, "status": "draft", "draftData": {},
+                                  "publishedData": null, "version": 0})),
+            }
+        }
+        "PATCH" => {
+            if let Err(r) = auth.require("entry:edit_all") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            let data = if body["data"].is_object() { body["data"].clone() } else { body.clone() };
+            let issues = validate_entry(&db, &pt, &data, false, None);
+            if !issues.is_empty() {
+                return fail_issues(issues);
+            }
+            let publish = body["publish"].as_bool().unwrap_or(true);
+            let existing = arr(&db, "entries").into_iter()
+                .find(|e| e["siteSlug"] == site && e["postType"] == slug);
+            let out = match existing {
+                Some(e) => {
+                    let eid = e["id"].clone();
+                    let stored = db["entries"].as_array_mut().unwrap()
+                        .iter_mut().find(|x| x["id"] == eid).unwrap();
+                    stored["draftData"] = data;
+                    if publish {
+                        stored["publishedData"] = stored["draftData"].clone();
+                        stored["status"] = json!("published");
+                        stored["publishedAt"] = json!(now());
+                    }
+                    stored["version"] = json!(stored["version"].as_i64().unwrap_or(1) + 1);
+                    stored["updatedAt"] = json!(now());
+                    push_version(stored, &auth.actor, "更新单例");
+                    entry_view(stored, Some(&pt))
+                }
+                None => {
+                    let id = next_id(&mut db);
+                    let entry = json!({
+                        "id": id, "siteSlug": site, "postType": slug, "slug": slug,
+                        "locale": "zh-CN",
+                        "status": if publish { "published" } else { "draft" },
+                        "draftData": data.clone(),
+                        "publishedData": if publish { data } else { Json::Null },
+                        "version": 1, "authorId": null, "createdAt": now(),
+                        "updatedAt": now(), "publishedAt": json!(now()),
+                        "scheduledAt": null, "unpublishAt": null, "trashedAt": null,
+                        "versions": []});
+                    db["entries"].as_array_mut().unwrap().push(entry.clone());
+                    entry_view(&entry, Some(&pt))
+                }
+            };
+            audit(&mut db, &auth.actor, "singleton.update", slug, "");
+            ok(out)
+        }
+        _ => fail(404, "not_found", "路由不存在"),
+    }
+}
+
+fn media_api(
+    cms: &Cms, method: &str, site: &str, parts: &[String],
+    query: &HashMap<String, String>, body: &Json, auth: &Auth,
+) -> Resp {
+    let mut db = cms.db.lock().unwrap();
+    match (method, parts) {
+        ("GET", []) => {
+            if let Err(r) = auth.require("media:read") { return r; }
+            let kind = query.get("kind").cloned();
+            let q = query.get("q").cloned().unwrap_or_default().to_lowercase();
+            let items: Vec<Json> = arr(&db, "media").into_iter()
+                .filter(|m| m["siteSlug"] == site)
+                .filter(|m| kind.is_none() || m["kind"].as_str() == kind.as_deref())
+                .filter(|m| q.is_empty()
+                    || m["filename"].as_str().unwrap_or("").to_lowercase().contains(&q)
+                    || m["alt"].as_str().unwrap_or("").to_lowercase().contains(&q))
+                .collect();
+            ok(json!({"items": items, "total": items.len()}))
+        }
+        ("POST", [] | [_]) => {
+            if let Err(r) = auth.require("media:upload") { return r; }
+            // URL sideload：只登记元数据（抓取后置，防 SSRF）
+            let filename = body["filename"].as_str().unwrap_or("upload.bin").to_string();
+            let mime = body["mimeType"].as_str().unwrap_or("application/octet-stream").to_string();
+            let kind = if mime.starts_with("image/") { "image" }
+                else if mime.starts_with("audio/") { "audio" }
+                else if mime.starts_with("video/") { "video" } else { "file" };
+            let data_url = body["dataUrl"].as_str().unwrap_or("");
+            let byte_size = body["byteSize"].as_i64()
+                .unwrap_or((data_url.len() * 3 / 4) as i64);
+            if byte_size > 20 * 1024 * 1024 {
+                return fail(413, "too_large", "媒体超过 20MB 上限");
+            }
+            let sha = sha256_hex(if data_url.is_empty() { &filename } else { data_url });
+            if let Some(existing) = arr(&db, "media").iter()
+                .find(|m| m["siteSlug"] == site && m["sha256"] == sha).cloned()
+            {
+                let mut out = existing;
+                out["deduplicated"] = json!(true);
+                return ok(out);
+            }
+            let id = next_id(&mut db);
+            let item = json!({
+                "id": id, "siteSlug": site, "filename": filename, "mimeType": mime,
+                "kind": kind, "byteSize": byte_size,
+                "width": body["width"], "height": body["height"],
+                "url": body["url"].as_str().unwrap_or(""),
+                "dataUrl": data_url,
+                "alt": body["alt"].as_str().unwrap_or(""),
+                "caption": body["caption"].as_str().unwrap_or(""),
+                "title": body["title"].as_str().unwrap_or(""),
+                "credit": body["credit"].as_str().unwrap_or(""),
+                "focalPoint": {"x": 0.5, "y": 0.5}, "sha256": sha,
+                "createdAt": now(), "createdBy": auth.actor});
+            db["media"].as_array_mut().unwrap().push(item.clone());
+            audit(&mut db, &auth.actor, "media.create", &id.to_string(), &filename);
+            fire_webhooks(&mut db, site, "media.created", &item);
+            created(item)
+        }
+        ("GET", [id]) => {
+            if let Err(r) = auth.require("media:read") { return r; }
+            match arr(&db, "media").iter().find(|m| m["id"].to_string() == *id) {
+                Some(m) => ok(m.clone()),
+                None => fail(404, "not_found", "媒体不存在"),
+            }
+        }
+        ("PATCH", [id]) => {
+            if let Err(r) = auth.require("media:upload") { return r; }
+            let Some(stored) = db["media"].as_array_mut().unwrap()
+                .iter_mut().find(|m| m["id"].to_string() == *id)
+            else { return fail(404, "not_found", "媒体不存在") };
+            for k in ["alt", "caption", "title", "credit", "focalPoint", "filename"] {
+                if !body[k].is_null() {
+                    stored[k] = body[k].clone();
+                }
+            }
+            let out = stored.clone();
+            audit(&mut db, &auth.actor, "media.update", id, "");
+            ok(out)
+        }
+        ("DELETE", [id]) => {
+            if let Err(r) = auth.require("media:delete") { return r; }
+            let referenced = arr(&db, "entries").iter().any(|e| {
+                e["status"] != "trashed"
+                    && e["draftData"].to_string().contains(&format!("\"{id}\""))
+            });
+            if referenced && query.get("force").map(|s| s.as_str()) != Some("true") {
+                return fail(409, "media_in_use", "媒体被内容引用，需 force 删除");
+            }
+            db["media"] = json!(arr(&db, "media").into_iter()
+                .filter(|m| m["id"].to_string() != *id).collect::<Vec<_>>());
+            audit(&mut db, &auth.actor, "media.delete", id, "");
+            fire_webhooks(&mut db, site, "media.deleted", &json!({"id": id}));
+            ok(json!({"ok": true}))
+        }
+        ("POST", [id, p]) if p == "complete" => {
+            if let Err(r) = auth.require("media:upload") { return r; }
+            match arr(&db, "media").iter().find(|m| m["id"].to_string() == *id) {
+                Some(m) => ok(m.clone()),
+                None => fail(404, "not_found", "媒体不存在"),
+            }
+        }
+        _ => fail(404, "not_found", "路由不存在"),
+    }
+}

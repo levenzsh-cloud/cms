@@ -13,8 +13,9 @@ AI 原生无头 CMS，Rust 实现：
 crates/kernel/       信任微内核：注册表 / fiber / effect 账本 / 事件五模式 /
                      能力复检 / Tool Registry / 沙箱 supervisor / Schema 校验
 crates/plugin-host/  Lumen 插件沙箱进程（IPC JSON 行协议，超时 kill）
-app/                 Laravel Rust 应用：第一方 bundle（content/ai/tools）、
-                     React 后台、Delivery API、MCP Server
+app/                 Laravel Rust 应用：完整 CMS 引擎（src/full.rs 三平面）、
+                     第一方 bundle、React 后台、MCP Server
+templates/           模板包：blog / docs / foreign-trade（manifest+schema+seed）
 plugins/             沙箱插件：seo-audit / inquiry / evil-test（恶意样本）
 examples/            示例插件（multilingual-check，默认不启用）
 reference/           MVP-0 Node 协议参考实现（历史）
@@ -36,9 +37,11 @@ reference/           MVP-0 Node 协议参考实现（历史）
 
 ```bash
 cargo build --workspace          # 内核 + 插件宿主 + 应用
-cd app && npm install && npm run build && cd ..
-cargo run -p cms-app             # http://localhost:8000
-cargo test -p cms-kernel         # 微内核测试
+cd app && npm install && npm run build
+cp .env.example .env             # 首次运行必须
+../target/debug/cms-app key:generate   # 生成 APP_KEY（加密 cookie/session）
+../target/debug/cms-app serve    # http://localhost:8000
+cargo test -p cms-kernel         # 微内核测试（在仓库根目录）
 ```
 
 后台可切换 admin / editor / viewer 验证权限；发布文章触发 SEO 插件钩子；

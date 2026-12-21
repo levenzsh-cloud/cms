@@ -135,3 +135,44 @@ pub async fn page_schema(request: Request) -> Json<Value> {
         None => err(format!("页面不存在 {key}")),
     }
 }
+
+/// 三平面入口：/admin-api/v1/*、/agent/v1/*、/delivery/v1/* 及根级产物。
+/// Bearer token = 会话 token 或 API key；x-role 仅作本地演示回退（无用户时）。
+pub async fn plane(request: Request) -> Response {
+    let method = format!("{:?}", request.method()).to_uppercase();
+    let path = request.path().to_string();
+    let full_url = request.full_url().to_string();
+    let mut query = std::collections::HashMap::new();
+    if let Some(qs) = full_url.split('?').nth(1) {
+        for pair in qs.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                query.insert(
+                    k.replace("%5B", "[").replace("%5D", "]"),
+                    v.replace('+', " ").replace("%20", " "),
+                );
+            }
+        }
+    }
+    let body: Value = request.json().unwrap_or_else(|_| json!({}));
+    let token = request.bearer_token().unwrap_or("").to_string();
+    let cms = cms();
+    let mut auth = crate::full::authenticate(&cms, &token);
+    if auth.user.is_none() && auth.api_key.is_none() {
+        if let Some(role) = request.header("x-role") {
+            // 本地演示模式：显式 x-role 头（生产应关闭，见 README）
+            auth.role = role.to_string();
+            auth.actor = format!("demo:{role}");
+            auth.caps = cms_kernel::role_caps(role).iter().map(|s| s.to_string()).collect();
+            auth.user = Some(json!({"id": 0, "email": "demo@local", "role": role,
+                                    "displayName": "演示用户", "status": "active"}));
+        }
+    }
+    let idem = request.header("idempotency-key").map(|s| s.to_string());
+    let resp = crate::full::dispatch(&cms, &method, &path, &query, &body, &auth,
+                                     idem.as_deref()).await;
+    let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::OK);
+    match resp.text {
+        Some((ct, text)) => (status, text.with_header("content-type", ct)).into_response(),
+        None => (status, Json(resp.body)).into_response(),
+    }
+}

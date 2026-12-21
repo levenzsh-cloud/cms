@@ -1,0 +1,5 @@
+{
+  "format": "lumen-schema",
+  "formatVersion": 1,
+  "note": "完整 schema 由内置模板提供，见 app/src/full.rs builtin_templates"
+}

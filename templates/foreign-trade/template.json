@@ -1,0 +1,28 @@
+{
+  "specVersion": 1,
+  "kind": "client",
+  "slug": "foreign-trade",
+  "name": "外贸独立站",
+  "summary": "产品 + 文章 + 询盘",
+  "category": "marketing",
+  "tags": [
+    "lumen-cms"
+  ],
+  "framework": "astro",
+  "coreVersion": ">=0.2.0",
+  "license": "MIT",
+  "author": {
+    "name": "Lumen CMS"
+  },
+  "planes": [
+    "delivery"
+  ],
+  "links": {
+    "demo": "https://example.com"
+  },
+  "schema": "schema/schema.json",
+  "seed": "schema/seed.ndjson",
+  "compatibleAdmins": [
+    "*"
+  ]
+}

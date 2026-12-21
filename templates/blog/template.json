@@ -1,0 +1,28 @@
+{
+  "specVersion": 1,
+  "kind": "client",
+  "slug": "blog",
+  "name": "博客",
+  "summary": "文章 + 分类 + 作者",
+  "category": "blog",
+  "tags": [
+    "lumen-cms"
+  ],
+  "framework": "astro",
+  "coreVersion": ">=0.2.0",
+  "license": "MIT",
+  "author": {
+    "name": "Lumen CMS"
+  },
+  "planes": [
+    "delivery"
+  ],
+  "links": {
+    "demo": "https://example.com"
+  },
+  "schema": "schema/schema.json",
+  "seed": "schema/seed.ndjson",
+  "compatibleAdmins": [
+    "*"
+  ]
+}

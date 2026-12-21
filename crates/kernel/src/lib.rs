@@ -40,17 +40,38 @@ impl Actor {
     }
 }
 
+/// 5 角色 RBAC（owner > admin > editor > writer > viewer），含旧 content:* 能力别名。
 pub fn role_caps(role: &str) -> &'static [&'static str] {
     match role {
+        "owner" => &[
+            "content:read", "content:write", "content:publish", "inquiry:read",
+            "inquiry:write", "settings:write", "ai:generate", "plugin:manage",
+            "entry:read", "entry:create", "entry:edit_all", "entry:publish",
+            "entry:delete", "media:read", "media:upload", "media:delete",
+            "schema:read", "schema:manage", "api_key:manage", "user:manage",
+            "audit:read", "site:manage", "org:manage",
+        ],
         "admin" => &[
             "content:read", "content:write", "content:publish", "inquiry:read",
             "inquiry:write", "settings:write", "ai:generate", "plugin:manage",
+            "entry:read", "entry:create", "entry:edit_all", "entry:publish",
+            "entry:delete", "media:read", "media:upload", "media:delete",
+            "schema:read", "schema:manage", "api_key:manage", "user:manage",
+            "audit:read", "site:manage",
         ],
         "editor" => &[
-            "content:read", "content:write", "inquiry:read", "inquiry:write",
-            "ai:generate",
+            "content:read", "content:write", "content:publish", "inquiry:read",
+            "inquiry:write", "ai:generate",
+            "entry:read", "entry:create", "entry:edit_all", "entry:publish",
+            "entry:delete", "media:read", "media:upload", "media:delete",
+            "schema:read", "audit:read",
         ],
-        _ => &["content:read", "inquiry:read"],
+        "writer" => &[
+            "content:read", "content:write", "inquiry:read", "ai:generate",
+            "entry:read", "entry:create", "entry:edit_own",
+            "media:read", "media:upload", "schema:read",
+        ],
+        _ => &["content:read", "inquiry:read", "entry:read", "media:read", "schema:read"],
     }
 }
 
@@ -670,10 +691,15 @@ mod tests {
         );
         let out = kernel.dispatch("e.water", json!({})).await.unwrap();
         assert_eq!(out, json!({"a": 1, "b": 2}));
+        // writer 无发布能力；editor/admin 可发布（5 角色 RBAC）
+        assert!(kernel
+            .call_tool("content.publish", json!({}), &Actor::user("writer"))
+            .await
+            .is_err());
         assert!(kernel
             .call_tool("content.publish", json!({}), &Actor::user("editor"))
             .await
-            .is_err());
+            .is_ok());
         assert!(kernel
             .call_tool("content.publish", json!({}), &Actor::user("admin"))
             .await

@@ -2,7 +2,20 @@ use laravel::prelude::*;
 
 use crate::http::handlers::cms;
 
-/// MCP 不走 web 中间件组（无 session / CSRF），自带 Bearer token scope 校验
+/// 无状态平面路由（无 session / CSRF）：MCP + 三平面 API + 根级产物。
+/// 各平面自带 Bearer 鉴权（会话 token / API key / MCP token）。
 pub fn routes(route: &mut Router) {
     route.post("/mcp", cms::mcp);
+    for prefix in ["/admin-api/v1", "/agent/v1", "/delivery/v1"] {
+        route.get(&format!("{prefix}/{{*path}}"), cms::plane);
+        route.post(&format!("{prefix}/{{*path}}"), cms::plane);
+        route.patch(&format!("{prefix}/{{*path}}"), cms::plane);
+        route.put(&format!("{prefix}/{{*path}}"), cms::plane);
+        route.delete(&format!("{prefix}/{{*path}}"), cms::plane);
+        route.get(prefix, cms::plane);
+    }
+    for artifact in ["/sitemap.xml", "/robots.txt", "/rss.xml", "/llms.txt",
+                     "/llms-full.txt", "/.well-known/agent-cms.json"] {
+        route.get(artifact, cms::plane);
+    }
 }
