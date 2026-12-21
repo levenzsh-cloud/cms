@@ -3,6 +3,7 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import laravel from 'laravel-vite-plugin';
 import { defineConfig, lazyPlugins } from 'vite-plus';
+import path from 'node:path';
 
 export default defineConfig(({ isSsrBuild }) => ({
     lint: {
@@ -15,6 +16,7 @@ export default defineConfig(({ isSsrBuild }) => ({
         singleQuote: true,
         ignorePatterns: ['**/*.md', 'resources/views/**'],
     },
+    resolve: { alias: { '@': path.resolve(__dirname, 'resources/js') } },
     plugins: lazyPlugins(() => [
         laravel({
             input: 'resources/js/app.tsx',

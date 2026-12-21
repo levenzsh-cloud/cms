@@ -3,8 +3,14 @@ import {
     Btn, Check, CommandPalette, SelectBox, SwitchToggle, TabsBar, TextArea,
     TextInput, Toasts, btnCls, cardCls, dangerCls, inputCls, labelCls,
     notifyToast, primaryCls,
-} from '../components/ui';
-import { createAgent, registerTools } from '@ui-sdk/react/agent';
+} from '../components/kit';
+import {
+    Activity, Blocks, Bot, FileText, Gauge, Globe, Image as ImageIcon, KeyRound,
+    Layers, LogOut, Moon, Puzzle, Search, Settings as SettingsIcon, Sparkles, Sun, UserRound, Users,
+} from 'lucide-react';
+import { Badge } from '@/components/ui/badge';
+import { Avatar, AvatarFallback } from '@/components/ui/avatar';
+import { Separator } from '@/components/ui/separator';
 
 /* Lumen CMS 完整后台：schema 驱动（导航/列表/表单由内容模型生成），
    功能面参考 OvertCMS Default Admin；插件页面走 Schema UI 声明式渲染。 */
@@ -49,16 +55,17 @@ const danger = dangerCls;
 const input = inputCls;
 const label = labelCls;
 const card = cardCls;
-const badge = 'inline-block rounded-full bg-slate-100 px-2 py-0.5 text-xs dark:bg-slate-800';
+const badge = 'inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-medium text-muted-foreground';
 
 function statusBadge(s: string) {
     const colors: Json = {
         published: 'bg-emerald-100 text-emerald-700', draft: 'bg-amber-100 text-amber-700',
-        scheduled: 'bg-sky-100 text-sky-700', archived: 'bg-slate-200 text-slate-600',
+        scheduled: 'bg-sky-100 text-sky-700', archived: 'bg-slate-200 text-foreground/70',
         trashed: 'bg-red-100 text-red-700',
     };
     const names: Json = { published: '已发布', draft: '草稿', scheduled: '定时', archived: '已归档', trashed: '回收站' };
-    return <span className={`inline-block rounded-full px-2 py-0.5 text-xs ${colors[s] || 'bg-slate-100'}`}>{names[s] || s}</span>;
+    return <span className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium ${colors[s] || 'bg-muted text-muted-foreground'}`}>
+        <span className="size-1.5 rounded-full bg-current opacity-70" />{names[s] || s}</span>;
 }
 
 function fmtTime(ts: number) {
@@ -90,16 +97,16 @@ function SchemaNode({ node, scope, role, refresh, notify }: Json) {
         case 'stack': return <div className="space-y-3">{kids}</div>;
         case 'grid': return <div className="grid gap-3" style={{ gridTemplateColumns: `repeat(${node.columns || 2},1fr)` }}>{kids}</div>;
         case 'card': return <div className={card}>{node.title && <h3 className="mb-2 font-semibold">{node.title}</h3>}{kids}</div>;
-        case 'text': return <p className={node.variant === 'muted' ? 'text-sm text-slate-500' : ''}>{String(resolve(node.text ?? node.value, scope) ?? '')}</p>;
-        case 'divider': return <hr className="border-slate-200 dark:border-slate-800" />;
+        case 'text': return <p className={node.variant === 'muted' ? 'text-sm text-muted-foreground' : ''}>{String(resolve(node.text ?? node.value, scope) ?? '')}</p>;
+        case 'divider': return <hr className="border-border " />;
         case 'alert': return <div className="rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-950">{String(resolve(node.text, scope) ?? '')}</div>;
         case 'stat-row': return <div className="flex gap-6">{(node.items || []).map((it: Json, i: number) => (
-            <div key={i}><div className="text-2xl font-bold">{String(resolve(it.value, scope) ?? '—')}</div>
-            <div className="text-xs text-slate-500">{it.label}</div></div>))}</div>;
+            <div key={i}><div className="text-[26px] font-semibold tracking-tight">{String(resolve(it.value, scope) ?? '—')}</div>
+            <div className="text-xs text-muted-foreground">{it.label}</div></div>))}</div>;
         case 'progress': {
             const v = Number(resolve(node.value, scope) ?? 0);
             return <div><div className="mb-1 flex justify-between text-xs"><span>{node.label}</span><span>{v}%</span></div>
-                <div className="h-2 rounded bg-slate-200"><div className="h-2 rounded bg-indigo-500" style={{ width: `${Math.min(100, v)}%` }} /></div></div>;
+                <div className="h-2 rounded bg-slate-200"><div className="h-2 rounded bg-primary/100" style={{ width: `${Math.min(100, v)}%` }} /></div></div>;
         }
         case 'list': {
             const items = resolve(node.items, scope) || [];
@@ -131,8 +138,8 @@ function SchemaNode({ node, scope, role, refresh, notify }: Json) {
             const max = Math.max(1, ...data.map((d: Json) => Number(d.value ?? d) || 0));
             return <div className="flex items-end gap-2" style={{ height: 120 }}>{data.map((d: Json, i: number) => (
                 <div key={i} className="flex flex-1 flex-col items-center gap-1">
-                    <div className="w-full rounded-t bg-indigo-500" style={{ height: `${(Number(d.value ?? d) / max) * 100}%` }} />
-                    <span className="text-xs text-slate-500">{d.label ?? i}</span></div>))}</div>;
+                    <div className="w-full rounded-t bg-primary/100" style={{ height: `${(Number(d.value ?? d) / max) * 100}%` }} />
+                    <span className="text-xs text-muted-foreground">{d.label ?? i}</span></div>))}</div>;
         }
         case 'button': return <Btn variant="primary" disabled={busy} onClick={async () => {
             if (node.action?.confirm && !confirm(node.action.confirm)) return;
@@ -140,7 +147,7 @@ function SchemaNode({ node, scope, role, refresh, notify }: Json) {
             try { await callTool(node.action.tool, node.action.params || {}, role); notify('已执行'); refresh(); }
             catch (e: Json) { notify(e.message); } finally { setBusy(false); }
         }}>{node.label}</Btn>;
-        default: return <div className="text-sm text-slate-400">[{node.type}]</div>;
+        default: return <div className="text-sm text-muted-foreground">[{node.type}]</div>;
     }
 }
 
@@ -170,24 +177,24 @@ function RichText({ value, onChange }: Json) {
     }, []);
     const cmd = (c: string, arg?: string) => { document.execCommand(c, false, arg); sync(); };
     const sync = () => onChange(ref.current?.innerHTML || '');
-    return <div className="rounded-lg border border-slate-300 dark:border-slate-700">
-        <div className="flex flex-wrap gap-1 border-b border-slate-200 p-1 dark:border-slate-800">
+    return <div className="rounded-lg border border-input ">
+        <div className="flex flex-wrap gap-1 border-b border-border p-1 ">
             {[['B', 'bold'], ['I', 'italic'], ['U', 'underline'], ['H2', 'formatBlock:h2'], ['H3', 'formatBlock:h3'],
               ['• 列表', 'insertUnorderedList'], ['1. 列表', 'insertOrderedList'], ['引用', 'formatBlock:blockquote']]
-                .map(([t, c]) => <Btn variant="ghost" key={c} type="button" className="rounded px-2 py-0.5 text-sm hover:bg-slate-100 dark:hover:bg-slate-800"
+                .map(([t, c]) => <Btn variant="ghost" key={c} type="button" className="rounded px-2 py-0.5 text-sm hover:bg-muted "
                     onClick={() => c.includes(':') ? cmd(c.split(':')[0], c.split(':')[1]) : cmd(c)}>{t}</Btn>)}
-            <Btn variant="ghost" type="button" className="rounded px-2 py-0.5 text-sm hover:bg-slate-100 dark:hover:bg-slate-800"
+            <Btn variant="ghost" type="button" className="rounded px-2 py-0.5 text-sm hover:bg-muted "
                 onClick={() => { const u = prompt('链接 URL'); if (u) cmd('createLink', u); }}>链接</Btn>
-            <Btn variant="ghost" type="button" className="rounded px-2 py-0.5 text-sm hover:bg-slate-100 dark:hover:bg-slate-800"
+            <Btn variant="ghost" type="button" className="rounded px-2 py-0.5 text-sm hover:bg-muted "
                 onClick={() => {
                     const block = prompt('插入 CMS 块类型（如 block_hero）');
                     if (block) cmd('insertHTML', `<cms-block type="${block}" data-props='{}'></cms-block><p></p>`);
                 }}>+ CMS 块</Btn>
-            <Btn variant="ghost" type="button" className="ml-auto rounded px-2 py-0.5 text-sm hover:bg-slate-100 dark:hover:bg-slate-800"
+            <Btn variant="ghost" type="button" className="ml-auto rounded px-2 py-0.5 text-sm hover:bg-muted "
                 onClick={() => setHtml(!html)}>{html ? '可视化' : 'HTML'}</Btn>
         </div>
         {html
-            ? <TextArea className="w-full p-3 font-mono text-sm dark:bg-slate-900" rows={8} value={value || ''}
+            ? <TextArea className="w-full p-3 font-mono text-sm " rows={8} value={value || ''}
                 onChange={(e) => onChange(e.target.value)} />
             : <div ref={ref} contentEditable suppressContentEditableWarning
                 className="min-h-32 p-3 text-sm outline-none [&_h2]:text-xl [&_h2]:font-bold [&_h3]:text-lg [&_h3]:font-semibold"
@@ -210,9 +217,9 @@ function FieldEditor({ field, value, onChange, components, postType }: Json) {
     const wrap = (el: Json) => (
         <div>
             <label className={label}>{field.label}{field.required && <span className="text-red-500"> *</span>}
-                <span className="ml-2 text-xs font-normal text-slate-400">{field.key} · {ty}</span></label>
+                <span className="ml-2 text-xs font-normal text-muted-foreground">{field.key} · {ty}</span></label>
             {el}
-            {field.instruction && <p className="mt-1 text-xs text-slate-400">AI 指引：{field.instruction}</p>}
+            {field.instruction && <p className="mt-1 text-xs text-muted-foreground">AI 指引：{field.instruction}</p>}
         </div>
     );
     switch (ty) {
@@ -251,7 +258,7 @@ function FieldEditor({ field, value, onChange, components, postType }: Json) {
             if (!subFields.length) return wrap(<TextArea className="font-mono" rows={4}
                 value={JSON.stringify(value || {}, null, 2)}
                 onChange={(e) => { try { onChange(JSON.parse(e.target.value)); } catch { /* typing */ } }} />);
-            return wrap(<div className="space-y-3 rounded-lg border border-slate-200 p-3 dark:border-slate-800">
+            return wrap(<div className="space-y-3 rounded-lg border border-border p-3 ">
                 {subFields.map((sf: Json) => <FieldEditor key={sf.key} field={sf} value={(value || {})[sf.key]}
                     components={components} postType={postType}
                     onChange={(v: Json) => onChange({ ...(value || {}), [sf.key]: v })} />)}
@@ -292,25 +299,45 @@ function Dashboard({ schema, go, notify }: Json) {
         api('/admin-api/v1/templates').then((d) => setTemplates(d.items || [])).catch(() => {});
     }, []);
     const cov = schema?.instructionCoverage;
-    return <div className="space-y-4">
-        <h1 className="text-2xl font-bold">Dashboard</h1>
-        <div className="grid gap-3 md:grid-cols-4">
-            <div className={card}><div className="text-3xl font-bold">{schema?.postTypes?.length ?? 0}</div><div className="text-sm text-slate-500">内容模型</div></div>
-            <div className={card}><div className="text-3xl font-bold">{mediaCount}</div><div className="text-sm text-slate-500">媒体资产</div></div>
-            <div className={card}><div className="text-3xl font-bold">{cov ? `${Math.round(cov.ratio * 100)}%` : '—'}</div>
-                <div className="text-sm text-slate-500">AI instruction 覆盖率</div>
-                {cov?.missing?.length > 0 && <div className="mt-1 text-xs text-amber-600">缺失：{cov.missing.slice(0, 3).join('、')}</div>}</div>
-            <div className={card}><div className="text-3xl font-bold">MCP</div>
-                <div className="text-sm text-slate-500">/mcp · Agent 平面 /agent/v1</div>
-                <Btn className="mt-2" onClick={() => go('agents')}>管理 Agent 访问</Btn></div>
+    const stats = [
+        { label: '内容模型', value: schema?.postTypes?.length ?? 0, icon: Layers, hint: 'PostType / Component' },
+        { label: '媒体资产', value: mediaCount, icon: ImageIcon, hint: '图片 / 文件 / 视频' },
+        { label: 'AI instruction 覆盖率', value: cov ? `${Math.round(cov.ratio * 100)}%` : '—', icon: Sparkles,
+          hint: cov?.missing?.length ? `缺失：${cov.missing.slice(0, 3).join('、')}` : '全部字段已标注' },
+        { label: 'Agent 接入', value: 'MCP', icon: Bot, hint: '/mcp · /agent/v1' },
+    ];
+    return <div className="space-y-6">
+        <div>
+            <h1 className="text-[26px] font-semibold tracking-tight">Dashboard</h1>
+            <p className="mt-1 text-sm text-muted-foreground">内容、媒体与 AI Agent 的运行概览。</p>
+        </div>
+        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+            {stats.map((st) => (
+                <div key={st.label} className={card}>
+                    <div className="flex items-center justify-between">
+                        <span className="text-sm font-medium text-muted-foreground">{st.label}</span>
+                        <span className="flex size-8 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                            <st.icon className="size-4" />
+                        </span>
+                    </div>
+                    <div className="mt-2 text-3xl font-semibold tracking-tight tabular-nums">{st.value}</div>
+                    <div className="mt-1 truncate text-xs text-muted-foreground">{st.hint}</div>
+                    {st.label === 'AI instruction 覆盖率' && cov && (
+                        <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-muted">
+                            <div className="h-full rounded-full bg-primary transition-all" style={{ width: `${Math.round(cov.ratio * 100)}%` }} />
+                        </div>)}
+                    {st.label === 'Agent 接入' && (
+                        <Btn className="mt-3" onClick={() => go('agents')}>管理 Agent 访问</Btn>)}
+                </div>
+            ))}
         </div>
         <div className={card}>
-            <h2 className="mb-3 font-semibold">内容模型</h2>
+            <h2 className="mb-1 text-base font-semibold tracking-tight">内容模型</h2><p className="mb-4 text-sm text-muted-foreground">Schema 驱动的集合与单例，点击打开列表或新建条目。</p>
             <div className="grid gap-2 md:grid-cols-2">
                 {(schema?.postTypes || []).map((pt: Json) => (
-                    <div key={pt.slug} className="flex items-center justify-between rounded-lg border border-slate-200 p-3 dark:border-slate-800">
+                    <div key={pt.slug} className="flex items-center justify-between rounded-lg border p-3.5 transition-colors hover:bg-muted/40">
                         <div><div className="font-medium">{pt.pluralName} <span className={badge}>{pt.kind}</span></div>
-                            <div className="text-xs text-slate-500">{pt.slug} · {pt.fields?.length} 字段 · {pt.instruction}</div></div>
+                            <div className="text-xs text-muted-foreground">{pt.slug} · {pt.fields?.length} 字段 · {pt.instruction}</div></div>
                         <div className="flex gap-2">
                             <Btn onClick={() => go(pt.kind === 'singleton' ? `singleton:${pt.slug}` : `content:${pt.slug}`)}>打开</Btn>
                             {pt.kind === 'collection' && <Btn variant="primary" onClick={() => go(`edit:${pt.slug}:new`)}>新建</Btn>}
@@ -319,7 +346,7 @@ function Dashboard({ schema, go, notify }: Json) {
             </div>
         </div>
         <div className={card}>
-            <h2 className="mb-3 font-semibold">Starter 模板（一键安装 schema + seed）</h2>
+            <h2 className="mb-1 text-base font-semibold tracking-tight">Starter 模板</h2><p className="mb-4 text-sm text-muted-foreground">一键安装 schema + seed 数据。</p>
             <div className="flex flex-wrap gap-2">
                 {templates.map((t: Json) => <Btn variant="ghost" key={t.slug} className={btn} onClick={async () => {
                     try {
@@ -330,11 +357,14 @@ function Dashboard({ schema, go, notify }: Json) {
             </div>
         </div>
         <div className={card}>
-            <h2 className="mb-3 font-semibold">最近活动</h2>
+            <h2 className="mb-4 text-base font-semibold tracking-tight">最近活动</h2>
             <ul className="space-y-1 text-sm">
-                {audit.slice(0, 8).map((a: Json) => <li key={a.id} className="flex justify-between">
-                    <span>{a.actor} · {a.action} · {a.resource}</span><span className="text-slate-400">{fmtTime(a.at)}</span></li>)}
-                {!audit.length && <li className="text-slate-400">暂无记录</li>}
+                {audit.slice(0, 8).map((a: Json) => <li key={a.id} className="flex items-center justify-between gap-4 border-b py-2.5 last:border-0">
+                    <span className="flex min-w-0 items-center gap-2.5">
+                        <span className="size-1.5 shrink-0 rounded-full bg-primary/60" />
+                        <span className="truncate">{a.actor} · {a.action} · {a.resource}</span></span>
+                    <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{fmtTime(a.at)}</span></li>)}
+                {!audit.length && <li className="text-muted-foreground">暂无记录</li>}
             </ul>
         </div>
     </div>;
@@ -370,7 +400,10 @@ function ContentList({ pt, go, notify }: Json) {
     };
     return <div className="space-y-4">
         <div className="flex items-center justify-between">
-            <h1 className="text-2xl font-bold">{pt.pluralName}</h1>
+            <div>
+                <h1 className="text-[26px] font-semibold tracking-tight">{pt.pluralName}</h1>
+                <p className="mt-1 text-sm text-muted-foreground">{pt.instruction || `${pt.slug} · ${pt.fields?.length ?? 0} 个字段`}</p>
+            </div>
             <Btn variant="primary" onClick={() => go(`edit:${pt.slug}:new`)}>+ 新建{pt.singularName}</Btn>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -379,29 +412,29 @@ function ContentList({ pt, go, notify }: Json) {
                     .map(([v, t]) => ({ value: v, label: t }))} />
             <TextInput className="max-w-56" placeholder="搜索…" value={q} onChange={(e) => setQ(e.target.value)} />
             {selected.size > 0 && <>
-                <span className="text-sm text-slate-500">已选 {selected.size}</span>
+                <span className="text-sm text-muted-foreground">已选 {selected.size}</span>
                 {['publish', 'unpublish', 'archive', 'restore'].map((a) =>
                     <Btn variant="ghost" key={a} className={btn} onClick={() => batch(a)}>{a}</Btn>)}
             </>}
         </div>
-        <div className={`${card} overflow-auto p-0`}>
+        <div className="overflow-auto rounded-xl border bg-card text-card-foreground shadow-sm">
             <table className="w-full text-sm">
-                <thead><tr className="border-b text-left dark:border-slate-800">
+                <thead><tr className="border-b text-left ">
                     <th className="p-3"><Check ariaLabel="全选" onChange={(checked: boolean) => setSelected(checked ? new Set(items.map((i) => i.id)) : new Set())} /></th>
                     <th className="p-3">标题</th><th className="p-3">Slug</th><th className="p-3">状态</th>
                     <th className="p-3">语言</th><th className="p-3">更新</th><th className="p-3">操作</th></tr></thead>
                 <tbody>
-                    {items.map((e) => <tr key={e.id} className="border-b last:border-0 dark:border-slate-800">
+                    {items.map((e) => <tr key={e.id} className="border-b last:border-0 ">
                         <td className="p-3"><Check ariaLabel="选择条目" checked={selected.has(e.id)} onChange={(checked: boolean) => {
                             const next = new Set(selected);
                             checked ? next.add(e.id) : next.delete(e.id);
                             setSelected(next);
                         }} /></td>
                         <td className="p-3 font-medium">{e.title}{e.hasUnpublishedChanges && <span className="ml-2 text-xs text-amber-600">未发布修改</span>}</td>
-                        <td className="p-3 text-slate-500">{e.slug}</td>
+                        <td className="p-3 text-muted-foreground">{e.slug}</td>
                         <td className="p-3">{statusBadge(e.status)}</td>
                         <td className="p-3">{e.locale}</td>
-                        <td className="p-3 text-slate-500">{fmtTime(e.updatedAt)}</td>
+                        <td className="p-3 text-muted-foreground">{fmtTime(e.updatedAt)}</td>
                         <td className="p-3"><div className="flex flex-wrap gap-1">
                             <Btn onClick={() => go(`edit:${pt.slug}:${e.id}`)}>编辑</Btn>
                             {e.status !== 'published' && e.status !== 'trashed' &&
@@ -413,7 +446,7 @@ function ContentList({ pt, go, notify }: Json) {
                                 : <Btn onClick={() => act(e.id, 'trash')}>回收站</Btn>}
                         </div></td>
                     </tr>)}
-                    {!items.length && <tr><td colSpan={7} className="p-6 text-center text-slate-400">暂无内容</td></tr>}
+                    {!items.length && <tr><td colSpan={7} className="p-6 text-center text-muted-foreground">暂无内容</td></tr>}
                 </tbody>
             </table>
         </div>
@@ -477,7 +510,7 @@ function EntryEditor({ pt, entryId, components, go, notify }: Json) {
     };
     return <div className="space-y-4">
         <div className="flex items-center justify-between">
-            <h1 className="text-2xl font-bold">{isNew ? `新建${pt.singularName}` : `编辑${pt.singularName}`}</h1>
+            <h1 className="text-[26px] font-semibold tracking-tight">{isNew ? `新建${pt.singularName}` : `编辑${pt.singularName}`}</h1>
             {!isSingleton && <Btn onClick={() => go(`content:${pt.slug}`)}>← 返回列表</Btn>}
         </div>
         <div className="grid gap-4 lg:grid-cols-[1fr_300px]">
@@ -494,7 +527,7 @@ function EntryEditor({ pt, entryId, components, go, notify }: Json) {
             <div className="space-y-4">
                 <div className={card}>
                     <h3 className="mb-3 font-semibold">发布</h3>
-                    {entry && <div className="mb-3 space-y-1 text-sm text-slate-500">
+                    {entry && <div className="mb-3 space-y-1 text-sm text-muted-foreground">
                         <div>状态：{statusBadge(entry.status || 'draft')}</div>
                         <div>版本：v{entry.version ?? 0} · ETag {entry.etag}</div>
                         <div>发布时间：{fmtTime(entry.publishedAt)}</div>
@@ -527,7 +560,7 @@ function EntryEditor({ pt, entryId, components, go, notify }: Json) {
                                 <span className="text-red-500 line-through">{String(entry.publishedData[k] ?? '∅')}</span> →
                                 <span className="text-emerald-600">{String(data[k] ?? '∅')}</span></li>)}
                         {JSON.stringify(entry.publishedData) === JSON.stringify(data) &&
-                            <li className="text-slate-400">与线上一致</li>}
+                            <li className="text-muted-foreground">与线上一致</li>}
                     </ul>
                 </div>}
             </div>
@@ -536,7 +569,7 @@ function EntryEditor({ pt, entryId, components, go, notify }: Json) {
             <div className="mb-3 flex justify-between"><h3 className="font-semibold">版本历史</h3>
                 <Btn onClick={() => setShowVersions(false)}>关闭</Btn></div>
             <ul className="space-y-2 text-sm">
-                {versions.map((v: Json) => <li key={v.version} className="flex items-center justify-between border-b pb-2 dark:border-slate-800">
+                {versions.map((v: Json) => <li key={v.version} className="flex items-center justify-between border-b pb-2 ">
                     <span>v{v.version} · {v.message} · {v.actor} · {fmtTime(v.at)}</span>
                     <Btn onClick={async () => {
                         const e = await api(`${apiBase}/collections/${pt.slug}/entries/${entryId}/versions/${v.version}/restore`,
@@ -574,7 +607,7 @@ function MediaLibrary({ notify }: Json) {
     };
     return <div className="space-y-4">
         <div className="flex items-center justify-between">
-            <h1 className="text-2xl font-bold">媒体库</h1>
+            <h1 className="text-[26px] font-semibold tracking-tight">媒体库</h1>
             <label className={`${primary} cursor-pointer`}>上传文件
                 <input type="file" multiple className="hidden" onChange={(e) => e.target.files && upload(e.target.files)} /></label>
         </div>
@@ -596,12 +629,12 @@ function MediaLibrary({ notify }: Json) {
                     className={`${card} text-left ${selected?.id === m.id ? 'ring-2 ring-indigo-500' : ''}`}>
                     {m.dataUrl && m.kind === 'image'
                         ? <img src={m.dataUrl} alt={m.alt} className="mb-2 h-28 w-full rounded object-cover" />
-                        : <div className="mb-2 flex h-28 items-center justify-center rounded bg-slate-100 text-3xl dark:bg-slate-800">
+                        : <div className="mb-2 flex h-28 items-center justify-center rounded bg-muted text-3xl ">
                             {m.kind === 'image' ? '🖼' : m.kind === 'video' ? '🎬' : m.kind === 'audio' ? '🎵' : '📄'}</div>}
                     <div className="truncate text-sm font-medium">{m.filename}</div>
-                    <div className="text-xs text-slate-500">{m.kind} · {(m.byteSize / 1024).toFixed(1)} KB</div>
+                    <div className="text-xs text-muted-foreground">{m.kind} · {(m.byteSize / 1024).toFixed(1)} KB</div>
                 </Btn>)}
-                {!items.length && <div className="text-slate-400">暂无媒体</div>}
+                {!items.length && <div className="text-muted-foreground">暂无媒体</div>}
             </div>
             {selected && <div className={`${card} h-fit space-y-3`}>
                 <h3 className="font-semibold">{selected.filename}</h3>
@@ -614,7 +647,7 @@ function MediaLibrary({ notify }: Json) {
                             const m = await api(`${apiBase}/media/${selected.id}`, { method: 'PATCH', body: { focalPoint } });
                             setSelected(m); notify('焦点已更新');
                         }} />}
-                <div className="text-xs text-slate-500">SHA-256 {String(selected.sha256).slice(0, 16)}… · {fmtTime(selected.createdAt)} · {selected.createdBy}</div>
+                <div className="text-xs text-muted-foreground">SHA-256 {String(selected.sha256).slice(0, 16)}… · {fmtTime(selected.createdAt)} · {selected.createdBy}</div>
                 {['alt', 'caption', 'title', 'credit'].map((k) => (
                     <div key={k}><label className={label}>{k}</label>
                         <TextInput  value={selected[k] || ''}
@@ -655,7 +688,7 @@ function FieldsBuilder({ fields, setFields }: Json) {
     };
     return <div className="space-y-2">
         {fields.map((f: Json, i: number) => (
-            <div key={i} className="rounded-lg border border-slate-200 p-3 dark:border-slate-800">
+            <div key={i} className="rounded-lg border border-border p-3 ">
                 <div className="flex flex-wrap items-center gap-2">
                     <TextInput className="max-w-36" value={f.key} placeholder="key"
                         onChange={(e) => update(i, { key: e.target.value })} />
@@ -710,7 +743,7 @@ function SchemaStudio({ schema, reload, notify }: Json) {
     };
     return <div className="space-y-4">
         <div className="flex items-center justify-between">
-            <h1 className="text-2xl font-bold">Schema Studio</h1>
+            <h1 className="text-[26px] font-semibold tracking-tight">Schema Studio</h1>
             <Btn variant="primary" onClick={() => setEditing(isComponent
                 ? { _new: true, slug: '', label: '', instruction: '', fields: [] }
                 : { _new: true, slug: '', singularName: '', pluralName: '', kind: 'collection',
@@ -723,14 +756,14 @@ function SchemaStudio({ schema, reload, notify }: Json) {
             <TabsBar ariaLabel="Schema 类型" value={tab}
                 onChange={(v: string) => { setTab(v as 'models' | 'components'); setEditing(null); }}
                 items={[{ value: 'models', label: '内容模型' }, { value: 'components', label: '块组件' }]} />
-            {schema?.instructionCoverage && <span className="self-center text-sm text-slate-500">
+            {schema?.instructionCoverage && <span className="self-center text-sm text-muted-foreground">
                 instruction 覆盖率 {Math.round(schema.instructionCoverage.ratio * 100)}%</span>}
         </div>
         <div className="grid gap-4 lg:grid-cols-[280px_1fr]">
             <div className={`${card} h-fit space-y-1`}>
                 {items.map((it: Json) => <Btn variant="ghost" key={it.slug} onClick={() => setEditing({ ...it })}
-                    className={`block w-full rounded-lg px-3 py-2 text-left text-sm hover:bg-slate-100 dark:hover:bg-slate-800 ${editing?.slug === it.slug ? 'bg-slate-100 dark:bg-slate-800' : ''}`}>
-                    {it.pluralName || it.label} <span className="text-xs text-slate-400">{it.slug} · {it.kind || 'component'}</span>
+                    className={`block w-full rounded-lg px-3 py-2 text-left text-sm hover:bg-muted  ${editing?.slug === it.slug ? 'bg-muted ' : ''}`}>
+                    {it.pluralName || it.label} <span className="text-xs text-muted-foreground">{it.slug} · {it.kind || 'component'}</span>
                 </Btn>)}
             </div>
             {editing ? <div className={`${card} space-y-4`}>
@@ -776,7 +809,7 @@ function SchemaStudio({ schema, reload, notify }: Json) {
                         setEditing(null); reload(); notify('已删除');
                     }}>删除</Btn>}
                 </div>
-            </div> : <div className={`${card} text-slate-400`}>左侧选择模型编辑，或新建。</div>}
+            </div> : <div className={`${card} text-muted-foreground`}>左侧选择模型编辑，或新建。</div>}
         </div>
     </div>;
 }
@@ -793,14 +826,14 @@ function Team({ notify }: Json) {
     }, []);
     useEffect(() => { load().catch((e) => notify(e.message)); }, [load]);
     return <div className="space-y-4">
-        <h1 className="text-2xl font-bold">团队</h1>
-        <div className={`${card} overflow-auto p-0`}>
-            <table className="w-full text-sm"><thead><tr className="border-b text-left dark:border-slate-800">
+        <h1 className="text-[26px] font-semibold tracking-tight">团队</h1>
+        <div className="overflow-auto rounded-xl border bg-card text-card-foreground shadow-sm">
+            <table className="w-full text-sm"><thead><tr className="border-b text-left ">
                 <th className="p-3">成员</th><th className="p-3">角色</th><th className="p-3">状态</th>
                 <th className="p-3">加入</th><th className="p-3">操作</th></tr></thead>
-                <tbody>{users.map((u) => <tr key={u.id} className="border-b last:border-0 dark:border-slate-800">
+                <tbody>{users.map((u) => <tr key={u.id} className="border-b last:border-0 ">
                     <td className="p-3"><div className="font-medium">{u.displayName || u.email}</div>
-                        <div className="text-xs text-slate-500">{u.email}</div></td>
+                        <div className="text-xs text-muted-foreground">{u.email}</div></td>
                     <td className="p-3"><SelectBox ariaLabel="用户角色" value={u.role}
                         onChange={async (v: string) => {
                             await api(`/admin-api/v1/users/${u.id}/role`, { method: 'PATCH', body: { role: v } });
@@ -808,7 +841,7 @@ function Team({ notify }: Json) {
                         }}
                         options={['owner', 'admin', 'editor', 'writer', 'viewer'].map((r) => ({ value: r, label: r }))} /></td>
                     <td className="p-3">{u.status}</td>
-                    <td className="p-3 text-slate-500">{fmtTime(u.createdAt)}</td>
+                    <td className="p-3 text-muted-foreground">{fmtTime(u.createdAt)}</td>
                     <td className="p-3"><div className="flex gap-1">
                         <Btn onClick={async () => {
                             await api(`/admin-api/v1/users/${u.id}/revoke-sessions`, { method: 'POST', body: {} });
@@ -860,20 +893,20 @@ function ApiKeys({ notify, agentMode }: Json) {
     }, []);
     useEffect(() => { load().catch((e) => notify(e.message)); }, [load]);
     return <div className="space-y-4">
-        <h1 className="text-2xl font-bold">{agentMode ? 'AI Agents' : 'API Keys'}</h1>
+        <h1 className="text-[26px] font-semibold tracking-tight">{agentMode ? 'AI Agents' : 'API Keys'}</h1>
         {agentMode && site && <div className={card}>
             <div className="flex items-center justify-between">
                 <div><div className="font-semibold">Agent 写入熔断</div>
-                    <div className="text-sm text-slate-500">暂停后所有 agent/API key 写操作被拒绝（423）</div></div>
+                    <div className="text-sm text-muted-foreground">暂停后所有 agent/API key 写操作被拒绝（423）</div></div>
                 <Btn variant={site.agentWritesPaused  ? 'primary' : 'danger'} onClick={async () => {
                     await api(`${apiBase}/agent-writes/${site.agentWritesPaused ? 'resume' : 'pause'}`,
                         { method: 'POST', body: {} });
                     notify(site.agentWritesPaused ? '已恢复 agent 写入' : '已暂停 agent 写入'); load();
                 }}>{site.agentWritesPaused ? '恢复写入' : '暂停写入'}</Btn>
             </div>
-            <div className="mt-3 space-y-1 text-sm text-slate-500">
-                <div>发现清单：<a className="text-indigo-600" href="/.well-known/agent-cms.json" target="_blank">/.well-known/agent-cms.json</a></div>
-                <div>Agent 提示词：<a className="text-indigo-600" href="/agent/v1/prompt" target="_blank">/agent/v1/prompt</a>（需 API key）</div>
+            <div className="mt-3 space-y-1 text-sm text-muted-foreground">
+                <div>发现清单：<a className="text-primary" href="/.well-known/agent-cms.json" target="_blank">/.well-known/agent-cms.json</a></div>
+                <div>Agent 提示词：<a className="text-primary" href="/agent/v1/prompt" target="_blank">/agent/v1/prompt</a>（需 API key）</div>
                 <div>MCP 端点：POST /mcp（Bearer API key）</div>
             </div>
             <Btn className="mt-3" onClick={async () => {
@@ -883,7 +916,7 @@ function ApiKeys({ notify, agentMode }: Json) {
                 const j = await r.json();
                 setMcpResult((j.result?.tools || []).map((t: Json) => t.name).join(', '));
             }}>在线测试 MCP tools/list</Btn>
-            {mcpResult && <div className="mt-2 break-all rounded bg-slate-50 p-2 text-xs dark:bg-slate-800">{mcpResult}</div>}
+            {mcpResult && <div className="mt-2 break-all rounded bg-muted/50 p-2 text-xs ">{mcpResult}</div>}
         </div>}
         <div className={card}>
             <h2 className="mb-3 font-semibold">新建 Key</h2>
@@ -906,21 +939,21 @@ function ApiKeys({ notify, agentMode }: Json) {
                 }}>创建</Btn>
             </div>
         </div>
-        <div className={`${card} overflow-auto p-0`}>
-            <table className="w-full text-sm"><thead><tr className="border-b text-left dark:border-slate-800">
+        <div className="overflow-auto rounded-xl border bg-card text-card-foreground shadow-sm">
+            <table className="w-full text-sm"><thead><tr className="border-b text-left ">
                 <th className="p-3">名称</th><th className="p-3">前缀</th><th className="p-3">预设</th>
                 <th className="p-3">Scopes</th><th className="p-3">最后使用</th><th className="p-3">状态</th><th className="p-3" /></tr></thead>
-                <tbody>{keys.map((k) => <tr key={k.id} className="border-b last:border-0 dark:border-slate-800">
+                <tbody>{keys.map((k) => <tr key={k.id} className="border-b last:border-0 ">
                     <td className="p-3 font-medium">{k.name}</td><td className="p-3 font-mono text-xs">{k.prefix}…</td>
                     <td className="p-3"><span className={badge}>{k.preset}</span></td>
-                    <td className="p-3 text-xs text-slate-500">{(k.scopes || []).join(', ')}</td>
-                    <td className="p-3 text-slate-500">{fmtTime(k.lastUsedAt)}</td>
+                    <td className="p-3 text-xs text-muted-foreground">{(k.scopes || []).join(', ')}</td>
+                    <td className="p-3 text-muted-foreground">{fmtTime(k.lastUsedAt)}</td>
                     <td className="p-3">{k.revokedAt ? '已撤销' : '有效'}</td>
                     <td className="p-3">{!k.revokedAt && <Btn variant="danger" onClick={async () => {
                         await api(`${apiBase}/api-keys/${k.id}`, { method: 'DELETE' }); load(); notify('已撤销');
                     }}>撤销</Btn>}</td>
                 </tr>)}
-                {!keys.length && <tr><td colSpan={7} className="p-6 text-center text-slate-400">暂无 Key</td></tr>}
+                {!keys.length && <tr><td colSpan={7} className="p-6 text-center text-muted-foreground">暂无 Key</td></tr>}
                 </tbody></table>
         </div>
     </div>;
@@ -931,7 +964,7 @@ function Visibility({ notify }: Json) {
     const [preview, setPreview] = useState('');
     const [artifact, setArtifact] = useState('robots.txt');
     useEffect(() => { api(`${apiBase}/visibility`).then(setVis).catch((e) => notify(e.message)); }, []);
-    if (!vis) return <div className="text-slate-400">加载中…</div>;
+    if (!vis) return <div className="text-muted-foreground">加载中…</div>;
     const set = (path: string, value: Json) => {
         const next = JSON.parse(JSON.stringify(vis));
         const parts = path.split('.');
@@ -948,7 +981,7 @@ function Visibility({ notify }: Json) {
                 : <TextInput  value={value ?? ''} onChange={(e) => set(path, e.target.value)} />}</div>;
     };
     return <div className="space-y-4">
-        <h1 className="text-2xl font-bold">Visibility（SEO / AEO）</h1>
+        <h1 className="text-[26px] font-semibold tracking-tight">Visibility（SEO / AEO）</h1>
         <div className={`${card} grid gap-4 md:grid-cols-2`}>
             {field('允许搜索引擎索引', 'allowIndexing', 'checkbox')}
             {field('标题模板（%s 占位）', 'titleTemplate')}
@@ -984,7 +1017,7 @@ function Visibility({ notify }: Json) {
                         setPreview(await api(`${apiBase}/visibility/preview/${a}`));
                     }}>{a}</Btn>)}
             </div>
-            <pre className="max-h-96 overflow-auto rounded bg-slate-50 p-3 text-xs dark:bg-slate-800">{preview || '点击上方产物预览'}</pre>
+            <pre className="max-h-96 overflow-auto rounded bg-muted/50 p-3 text-xs ">{preview || '点击上方产物预览'}</pre>
         </div>
     </div>;
 }
@@ -1004,7 +1037,7 @@ function Operations({ notify }: Json) {
     }, []);
     useEffect(() => { load().catch((e) => notify(e.message)); }, [load]);
     return <div className="space-y-4">
-        <h1 className="text-2xl font-bold">运维</h1>
+        <h1 className="text-[26px] font-semibold tracking-tight">运维</h1>
         <TabsBar ariaLabel="运维分区" value={tab} onChange={setTab}
             items={[['webhooks', 'Webhooks'], ['redirects', '重定向'], ['audit', '审计日志']]
                 .map(([v, t]) => ({ value: v, label: t }))} />
@@ -1030,8 +1063,8 @@ function Operations({ notify }: Json) {
             {hooks.map((h) => <div key={h.id} className={card}>
                 <div className="flex items-center justify-between">
                     <div><span className="font-medium">{h.name}</span>
-                        <span className="ml-2 text-sm text-slate-500">{h.url}</span>
-                        <div className="text-xs text-slate-400">{(h.events || []).join(', ')}</div></div>
+                        <span className="ml-2 text-sm text-muted-foreground">{h.url}</span>
+                        <div className="text-xs text-muted-foreground">{(h.events || []).join(', ')}</div></div>
                     <div className="flex gap-1">
                         <Btn onClick={async () => {
                             const r = await api(`${apiBase}/webhooks/${h.id}/test`, { method: 'POST', body: {} });
@@ -1066,10 +1099,10 @@ function Operations({ notify }: Json) {
                     }}>添加</Btn>
                 </div>
             </div>
-            <div className={`${card} overflow-auto p-0`}><table className="w-full text-sm">
-                <thead><tr className="border-b text-left dark:border-slate-800">
+            <div className="overflow-auto rounded-xl border bg-card text-card-foreground shadow-sm"><table className="w-full text-sm">
+                <thead><tr className="border-b text-left ">
                     <th className="p-3">From</th><th className="p-3">To</th><th className="p-3">状态码</th><th className="p-3" /></tr></thead>
-                <tbody>{redirects.map((r) => <tr key={r.id} className="border-b last:border-0 dark:border-slate-800">
+                <tbody>{redirects.map((r) => <tr key={r.id} className="border-b last:border-0 ">
                     <td className="p-3 font-mono text-xs">{r.fromPath}</td>
                     <td className="p-3 font-mono text-xs">{r.toPath}</td>
                     <td className="p-3">{r.statusCode}</td>
@@ -1077,13 +1110,13 @@ function Operations({ notify }: Json) {
                         await api(`${apiBase}/redirects/${r.id}`, { method: 'DELETE' }); load();
                     }}>删除</Btn></td></tr>)}</tbody></table></div>
         </>}
-        {tab === 'audit' && <div className={`${card} overflow-auto p-0`}>
+        {tab === 'audit' && <div className="overflow-auto rounded-xl border bg-card text-card-foreground shadow-sm">
             <div className="flex justify-between p-3"><span className="font-semibold">审计日志</span>
                 <a className={btn} href="/admin-api/v1/audit-logs/export" target="_blank">导出 NDJSON</a></div>
-            <table className="w-full text-sm"><thead><tr className="border-b text-left dark:border-slate-800">
+            <table className="w-full text-sm"><thead><tr className="border-b text-left ">
                 <th className="p-3">时间</th><th className="p-3">Actor</th><th className="p-3">动作</th><th className="p-3">资源</th></tr></thead>
-                <tbody>{audit.map((a) => <tr key={a.id} className="border-b last:border-0 dark:border-slate-800">
-                    <td className="p-3 text-slate-500">{fmtTime(a.at)}</td><td className="p-3">{a.actor}</td>
+                <tbody>{audit.map((a) => <tr key={a.id} className="border-b last:border-0 ">
+                    <td className="p-3 text-muted-foreground">{fmtTime(a.at)}</td><td className="p-3">{a.actor}</td>
                     <td className="p-3">{a.action}</td><td className="p-3">{a.resource}</td></tr>)}</tbody></table>
         </div>}
     </div>;
@@ -1100,9 +1133,9 @@ function Settings({ notify, reloadSchema }: Json) {
         api('/admin-api/v1/organization').then(setOrg).catch(() => {});
         api('/admin-api/v1/system/runtime').then(setRuntime).catch(() => {});
     }, []);
-    if (!site) return <div className="text-slate-400">加载中…</div>;
+    if (!site) return <div className="text-muted-foreground">加载中…</div>;
     return <div className="space-y-4">
-        <h1 className="text-2xl font-bold">站点设置</h1>
+        <h1 className="text-[26px] font-semibold tracking-tight">站点设置</h1>
         <div className={`${card} grid gap-4 md:grid-cols-2`}>
             {[['name', '站点名'], ['baseUrl', 'Base URL'], ['timezone', '时区'], ['defaultLocale', '默认语言']]
                 .map(([k, t]) => <div key={k}><label className={label}>{t}</label>
@@ -1143,7 +1176,7 @@ function Settings({ notify, reloadSchema }: Json) {
                         { components: schema.components, postTypes: schema.postTypes }).slice(0, 500) + '…');
                 }}>Schema Pull</Btn>
             </div>
-            {codegen && <pre className="mt-3 max-h-64 overflow-auto rounded bg-slate-50 p-3 text-xs dark:bg-slate-800">{codegen}</pre>}
+            {codegen && <pre className="mt-3 max-h-64 overflow-auto rounded bg-muted/50 p-3 text-xs ">{codegen}</pre>}
             <TextArea className="mt-3 font-mono" rows={5} placeholder="粘贴 NDJSON 导入…"
                 value={importText} onChange={(e) => setImportText(e.target.value)} />
             <div className="mt-2 flex gap-2">
@@ -1159,7 +1192,7 @@ function Settings({ notify, reloadSchema }: Json) {
         </div>
         {runtime && <div className={card}>
             <h2 className="mb-2 font-semibold">运行时（只读）</h2>
-            <pre className="overflow-auto rounded bg-slate-50 p-3 text-xs dark:bg-slate-800">
+            <pre className="overflow-auto rounded bg-muted/50 p-3 text-xs ">
                 {JSON.stringify(runtime, null, 2)}</pre>
         </div>}
     </div>;
@@ -1169,7 +1202,7 @@ function Account({ user, notify }: Json) {
     const [profile, setProfile] = useState<Json>(user || {});
     const [pw, setPw] = useState({ current: '', next: '' });
     return <div className="space-y-4">
-        <h1 className="text-2xl font-bold">账号与安全</h1>
+        <h1 className="text-[26px] font-semibold tracking-tight">账号与安全</h1>
         <div className={`${card} grid gap-4 md:grid-cols-2`}>
             {[['displayName', '显示名'], ['title', '头衔'], ['timezone', '时区'], ['locale', '语言']]
                 .map(([k, t]) => <div key={k}><label className={label}>{t}</label>
@@ -1198,7 +1231,7 @@ function Account({ user, notify }: Json) {
                     } catch (e: Json) { notify(e.message); }
                 }}>修改</Btn>
             </div>
-            <p className="mt-3 text-sm text-slate-500">两步验证 / Passkey / OIDC：后置（见 docs/OVERT-MAPPING.md）。</p>
+            <p className="mt-3 text-sm text-muted-foreground">两步验证 / Passkey / OIDC：后置（见 docs/OVERT-MAPPING.md）。</p>
         </div>
     </div>;
 }
@@ -1220,17 +1253,17 @@ function Plugins({ composition, role, notify, refreshComposition }: Json) {
         setPageSchema(await r.json()); setPageKey(key);
     };
     return <div className="space-y-4">
-        <h1 className="text-2xl font-bold">插件（Lumen 沙箱）</h1>
-        <div className={`${card} overflow-auto p-0`}>
-            <table className="w-full text-sm"><thead><tr className="border-b text-left dark:border-slate-800">
+        <h1 className="text-[26px] font-semibold tracking-tight">插件（Lumen 沙箱）</h1>
+        <div className="overflow-auto rounded-xl border bg-card text-card-foreground shadow-sm">
+            <table className="w-full text-sm"><thead><tr className="border-b text-left ">
                 <th className="p-3">插件</th><th className="p-3">类型</th><th className="p-3">状态</th>
                 <th className="p-3">提供</th><th className="p-3">权限</th><th className="p-3" /></tr></thead>
                 <tbody>{(composition?.plugins || []).map((p: Json) => (
-                    <tr key={p.id} className="border-b last:border-0 dark:border-slate-800">
+                    <tr key={p.id} className="border-b last:border-0 ">
                         <td className="p-3 font-medium">{p.id}</td><td className="p-3">{p.kind}</td>
                         <td className="p-3"><span className={badge}>{p.state}</span></td>
                         <td className="p-3 text-xs">{(p.provides || []).join(', ')}</td>
-                        <td className="p-3 text-xs text-slate-500">{(p.permissions || []).join(', ')}</td>
+                        <td className="p-3 text-xs text-muted-foreground">{(p.permissions || []).join(', ')}</td>
                         <td className="p-3">{p.kind === 'sandbox' && (
                             p.state === 'Active'
                                 ? <Btn onClick={() => toggle(p.id, 'disable')}>禁用</Btn>
@@ -1277,7 +1310,7 @@ function AiPluginGen({ notify }: Json) {
     };
     return <div className={card}>
         <h2 className="mb-2 font-semibold">AI 生成插件</h2>
-        <p className="mb-3 text-sm text-slate-500">
+        <p className="mb-3 text-sm text-muted-foreground">
             聊天描述需求 → 生成 manifest + 代码 → 静态检查 → Lumen 沙箱试运行 → 你审批权限后热安装。
             生成插件与第三方插件同一套沙箱规则，重启后自动恢复已安装的。</p>
         <div className="flex gap-2">
@@ -1294,14 +1327,14 @@ function AiPluginGen({ notify }: Json) {
         </div>
         <div className="mt-4 space-y-2">
             {plugins.map((p: Json) => <div key={p.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 p-3 dark:border-slate-800">
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border p-3 ">
                 <div>
                     <span className="font-medium">{p.name}</span>
-                    <span className="ml-2 rounded-full bg-slate-100 px-2 py-0.5 text-xs dark:bg-slate-800">
+                    <span className="ml-2 rounded-full bg-muted px-2 py-0.5 text-xs ">
                         {p.status === 'installed' ? '已安装' : p.status === 'disabled' ? '已禁用' : '草稿'}</span>
-                    <span className="ml-1 text-xs text-slate-400">{p.source === 'llm' ? 'LLM 生成' : '模拟生成'}</span>
-                    <div className="text-xs text-slate-500">{p.id} · {p.description}</div>
-                    <div className="text-xs text-slate-500">
+                    <span className="ml-1 text-xs text-muted-foreground">{p.source === 'llm' ? 'LLM 生成' : '模拟生成'}</span>
+                    <div className="text-xs text-muted-foreground">{p.id} · {p.description}</div>
+                    <div className="text-xs text-muted-foreground">
                         工具 {(p.tools || []).map((t: Json) => t.name).join(', ')} · 权限 {(p.permissions || []).join(', ') || '无'}
                         {' · '}试运行 {p.trial?.ok ? '✓' : '✗'}</div>
                 </div>
@@ -1317,10 +1350,10 @@ function AiPluginGen({ notify }: Json) {
                     }}>删除</Btn>
                 </div>
             </div>)}
-            {!plugins.length && <div className="text-sm text-slate-400">还没有生成插件，上面描述一个试试。</div>}
+            {!plugins.length && <div className="text-sm text-muted-foreground">还没有生成插件，上面描述一个试试。</div>}
         </div>
-        {detail && <div className="mt-4 rounded-lg border border-slate-200 p-4 dark:border-slate-800">
-            <h3 className="font-semibold">{detail.plugin.name} <span className="text-xs text-slate-400">{detail.plugin.id}</span></h3>
+        {detail && <div className="mt-4 rounded-lg border border-border p-4 ">
+            <h3 className="font-semibold">{detail.plugin.name} <span className="text-xs text-muted-foreground">{detail.plugin.id}</span></h3>
             {(detail.plugin.issues || []).length > 0 && <div className="mt-2 rounded bg-red-50 p-2 text-sm text-red-700 dark:bg-red-950">
                 静态检查问题：{detail.plugin.issues.join('；')}</div>}
             <div className="mt-2 text-sm">
@@ -1362,9 +1395,9 @@ function AiPluginGen({ notify }: Json) {
                 }}>迭代</Btn>
             </div>
             <details className="mt-3">
-                <summary className="cursor-pointer text-sm text-slate-500">查看生成代码</summary>
-                <pre className="mt-2 max-h-80 overflow-auto rounded bg-slate-50 p-3 text-xs dark:bg-slate-800">{detail.code}</pre>
-                <pre className="mt-2 max-h-60 overflow-auto rounded bg-slate-50 p-3 text-xs dark:bg-slate-800">
+                <summary className="cursor-pointer text-sm text-muted-foreground">查看生成代码</summary>
+                <pre className="mt-2 max-h-80 overflow-auto rounded bg-muted/50 p-3 text-xs ">{detail.code}</pre>
+                <pre className="mt-2 max-h-60 overflow-auto rounded bg-muted/50 p-3 text-xs ">
                     {JSON.stringify(detail.manifest, null, 2)}</pre>
             </details>
         </div>}
@@ -1394,9 +1427,12 @@ function AiGenerate({ role, notify }: Json) {
     const applyPreset = (preset: Json) => setForm({ ...form, id: preset.id, name: preset.name,
         type: preset.type, baseUrl: preset.baseUrl, model: preset.model, apiKeyEnv: preset.apiKeyEnv });
     return <div className="space-y-4">
-        <h1 className="text-2xl font-bold">AI 服务商与生成</h1>
+        <div>
+            <h1 className="text-[26px] font-semibold tracking-tight">AI 服务商与生成</h1>
+            <p className="mt-1 text-sm text-muted-foreground">配置模型服务商后，AI 生成页面 / 插件与内容工具将走真实 LLM；未配置时使用本地模拟。</p>
+        </div>
         <div className={card}>
-            <h2 className="mb-3 font-semibold">服务商配置</h2>
+            <h2 className="mb-1 text-base font-semibold tracking-tight">服务商配置</h2><p className="mb-4 text-sm text-muted-foreground">点预设快速填充，再填 API Key 保存。</p>
             <div className="mb-3 flex flex-wrap gap-2">
                 {presets.map((p: Json) => <Btn variant="ghost" key={p.id} className={btn} onClick={() => applyPreset(p)}>{p.name}</Btn>)}
             </div>
@@ -1430,11 +1466,11 @@ function AiGenerate({ role, notify }: Json) {
             }}>保存服务商</Btn>
             <div className="mt-4 space-y-2">
                 {providers.map((p: Json) => <div key={p.id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 p-3 dark:border-slate-800">
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border p-3 ">
                     <div>
                         <span className="font-medium">{p.name}</span>
                         {defaultId === p.id && <span className="ml-2 rounded-full bg-emerald-100 px-2 py-0.5 text-xs text-emerald-700">默认</span>}
-                        <div className="text-xs text-slate-500">{p.baseUrl} · {p.model} · Key {p.hasKey ? p.apiKeyMasked : '未配置'}</div>
+                        <div className="text-xs text-muted-foreground">{p.baseUrl} · {p.model} · Key {p.hasKey ? p.apiKeyMasked : '未配置'}</div>
                     </div>
                     <div className="flex gap-1">
                         <Btn onClick={() => setForm({ ...form, ...p, apiKey: '' })}>编辑</Btn>
@@ -1453,10 +1489,10 @@ function AiGenerate({ role, notify }: Json) {
                         }}>删除</Btn>
                     </div>
                 </div>)}
-                {!providers.length && <div className="text-sm text-slate-400">
+                {!providers.length && <div className="text-sm text-muted-foreground">
                     未配置服务商时 AI 走模拟；也可设环境变量 AI_BASE_URL / AI_API_KEY / AI_MODEL。</div>}
             </div>
-            {usage && <div className="mt-3 text-sm text-slate-500">
+            {usage && <div className="mt-3 text-sm text-muted-foreground">
                 用量：{usage.calls} 次调用 · prompt {usage.totalPromptTokens} tokens · completion {usage.totalCompletionTokens} tokens</div>}
         </div>
         <AiPluginGen notify={notify} />
@@ -1472,11 +1508,11 @@ function AiGenerate({ role, notify }: Json) {
                     } catch (e: Json) { notify(e.message); }
                 }}>发送</Btn>
             </div>
-            {chatReply && <pre className="mt-3 whitespace-pre-wrap rounded bg-slate-50 p-3 text-sm dark:bg-slate-800">{chatReply}</pre>}
+            {chatReply && <pre className="mt-3 whitespace-pre-wrap rounded bg-muted/50 p-3 text-sm ">{chatReply}</pre>}
         </div>
         <div className={card}>
             <h2 className="mb-2 font-semibold">AI 生成页面</h2>
-            <p className="mb-3 text-sm text-slate-500">聊天生成 Schema UI 页面：配置服务商后由 LLM 生成，生成物过同一校验器与权限复检；未配置时走模拟生成。</p>
+            <p className="mb-3 text-sm text-muted-foreground">聊天生成 Schema UI 页面：配置服务商后由 LLM 生成，生成物过同一校验器与权限复检；未配置时走模拟生成。</p>
             <div className="flex gap-2">
                 <TextInput  value={promptText} onChange={(e) => setPromptText(e.target.value)} />
                 <Btn variant="primary" onClick={async () => {
@@ -1519,10 +1555,18 @@ function AuthGate({ onDone, notify }: Json) {
             onDone(r.user);
         } catch (e: Json) { notify(e.message); }
     };
-    return <div className="flex min-h-screen items-center justify-center bg-slate-50 p-4 dark:bg-slate-950">
-        <div className={`${card} w-full max-w-sm space-y-3`}>
-            <h1 className="text-xl font-bold">Lumen CMS</h1>
-            <p className="text-sm text-slate-500">{setupRequired ? '首次运行：创建 Owner 账号' : '登录后台'}</p>
+    return <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-background p-4">
+        <div aria-hidden className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_60%_50%_at_50%_-10%,oklch(0.87_0.065_274/0.45),transparent)]" />
+        <div className="relative w-full max-w-sm space-y-4 rounded-2xl border bg-card p-7 shadow-[0_16px_48px_-16px_rgb(15_23_42/0.18)]">
+            <div className="space-y-3 text-center">
+                <div className="mx-auto flex size-11 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-sm">
+                    <Blocks className="size-6" />
+                </div>
+                <div>
+                    <h1 className="text-xl font-semibold tracking-tight">Lumen CMS</h1>
+                    <p className="mt-1 text-sm text-muted-foreground">{setupRequired ? '首次运行：创建 Owner 账号' : '登录后台继续'}</p>
+                </div>
+            </div>
             <TextInput  placeholder="邮箱" value={form.email}
                 onChange={(e) => setForm({ ...form, email: e.target.value })} />
             {mode !== 'forgot' && <TextInput type="password"  placeholder="密码（≥8 位）" value={form.password}
@@ -1538,9 +1582,9 @@ function AuthGate({ onDone, notify }: Json) {
             <Btn variant="primary" className="w-full" onClick={submit}>
                 {setupRequired ? '创建 Owner 并进入' : mode === 'forgot' ? '发送重置' : mode === 'reset' ? '重置密码' : '登录'}</Btn>
             {!setupRequired && <div className="flex justify-between text-sm">
-                <Btn variant="ghost" className="text-indigo-600" onClick={() => setMode(mode === 'forgot' ? 'login' : 'forgot')}>
+                <Btn variant="ghost" className="text-primary" onClick={() => setMode(mode === 'forgot' ? 'login' : 'forgot')}>
                     {mode === 'forgot' ? '返回登录' : '忘记密码'}</Btn>
-                <span className="text-slate-400">邀请链接可直接打开接受</span>
+                <span className="text-muted-foreground">邀请链接可直接打开接受</span>
             </div>}
         </div>
     </div>;
@@ -1555,13 +1599,6 @@ export default function Admin(props: Json) {
     const [palette, setPalette] = useState(false);
     const [dark, setDark] = useState(false);
     const notify = useCallback((msg: string) => notifyToast(msg), []);
-    useEffect(() => {
-        const agent = createAgent({
-            allow: (step: Json) => !step.confirm || confirm(step.confirm),
-        });
-        const unregister = registerTools(agent, { allow: () => true });
-        return () => { unregister?.(); };
-    }, []);
     const reloadSchema = useCallback(async () => {
         try { setSchema(await api(`${apiBase}/schema`)); } catch { /* 未登录 */ }
     }, []);
@@ -1592,20 +1629,32 @@ export default function Admin(props: Json) {
     }, [dark]);
 
     const role = user?.role === 'owner' ? 'admin' : (user?.role || 'viewer');
-    const nav: [string, string][] = useMemo(() => {
-        const items: [string, string][] = [['dashboard', '🏠 Dashboard']];
-        for (const pt of schema?.postTypes || []) {
-            items.push([pt.kind === 'singleton' ? `singleton:${pt.slug}` : `content:${pt.slug}`,
-                `📄 ${pt.pluralName}`]);
-        }
-        items.push(['media', '🖼 媒体库'], ['schema', '🧩 内容模型'], ['team', '👥 团队'],
-            ['agents', '🤖 AI Agents'], ['api-keys', '🔑 API Keys'], ['visibility', '🔎 Visibility'],
-            ['operations', '🛠 运维'], ['settings', '⚙️ 站点设置'], ['plugins', '🔌 插件'],
-            ['ai', '✨ AI 服务商'], ['account', '👤 账号']);
-        return items;
+    const navSections: { label: string; items: { view: string; label: string; icon: Json }[] }[] = useMemo(() => {
+        const content = (schema?.postTypes || []).map((pt: Json) => ({
+            view: pt.kind === 'singleton' ? `singleton:${pt.slug}` : `content:${pt.slug}`,
+            label: pt.pluralName, icon: FileText,
+        }));
+        return [
+            { label: '概览', items: [{ view: 'dashboard', label: 'Dashboard', icon: Gauge }] },
+            { label: '内容', items: [...content,
+                { view: 'media', label: '媒体库', icon: ImageIcon },
+                { view: 'schema', label: '内容模型', icon: Layers }] },
+            { label: 'AI 与接入', items: [
+                { view: 'ai', label: 'AI 服务商', icon: Sparkles },
+                { view: 'agents', label: 'AI Agents', icon: Bot },
+                { view: 'api-keys', label: 'API Keys', icon: KeyRound },
+                { view: 'plugins', label: '插件', icon: Puzzle }] },
+            { label: '站点', items: [
+                { view: 'visibility', label: 'Visibility', icon: Globe },
+                { view: 'operations', label: '运维', icon: Activity },
+                { view: 'settings', label: '站点设置', icon: SettingsIcon },
+                { view: 'team', label: '团队', icon: Users },
+                { view: 'account', label: '账号', icon: UserRound }] },
+        ];
     }, [schema]);
+    const nav = navSections.flatMap((sec) => sec.items);
 
-    if (!checked) return <div className="p-8 text-slate-400">加载中…</div>;
+    if (!checked) return <div className="p-8 text-muted-foreground">加载中…</div>;
     if (!user) return <>
         <AuthGate onDone={(u: Json) => setUser(u)} notify={notify} />
         <Toasts />
@@ -1641,34 +1690,75 @@ export default function Admin(props: Json) {
         }
     };
 
-    return <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+    return <div className="min-h-screen bg-background text-foreground">
         <div className="flex">
-            <aside className="sticky top-0 flex h-screen w-60 shrink-0 flex-col border-r border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-                <div className="mb-1 text-lg font-bold">Lumen CMS</div>
-                <div className="mb-4 text-xs text-slate-500">AI 原生 · Laravel Rust + Lumen 插件</div>
-                <Btn className="mb-3 text-left" onClick={() => setPalette(true)}>⌘K 命令面板</Btn>
-                <nav className="flex-1 space-y-0.5 overflow-auto">
-                    {nav.map(([v, t]) => <Btn variant="ghost" key={v} onClick={() => setView(v)}
-                        className={`block w-full rounded-lg px-3 py-2 text-left text-sm ${view === v
-                            ? 'bg-indigo-50 font-medium text-indigo-700 dark:bg-indigo-950'
-                            : 'hover:bg-slate-100 dark:hover:bg-slate-800'}`}>{t}</Btn>)}
-                </nav>
-                <div className="border-t border-slate-200 pt-3 text-sm dark:border-slate-800">
-                    <div className="font-medium">{user.displayName || user.email}</div>
-                    <div className="text-xs text-slate-500">{user.email} · {user.role}</div>
-                    <div className="mt-2 flex gap-2">
-                        <Btn onClick={() => setDark(!dark)}>{dark ? '☀️' : '🌙'}</Btn>
-                        <Btn onClick={async () => {
-                            await api('/admin-api/v1/auth/logout', { method: 'POST', body: {} }).catch(() => {});
-                            localStorage.removeItem('cms-token'); setUser(null);
-                        }}>登出</Btn>
+            <aside className="sticky top-0 flex h-screen w-[260px] shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground">
+                <div className="flex items-center gap-3 px-4 pt-5 pb-4">
+                    <div className="flex size-9 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-sm">
+                        <Blocks className="size-5" />
+                    </div>
+                    <div className="min-w-0">
+                        <div className="truncate text-[15px] font-semibold tracking-tight">Lumen CMS</div>
+                        <div className="truncate text-xs text-muted-foreground">AI 原生 · 插件沙箱</div>
                     </div>
                 </div>
+                <div className="px-3 pb-2">
+                    <button onClick={() => setPalette(true)}
+                        className="flex h-9 w-full items-center gap-2 rounded-md border bg-background/60 px-3 text-sm text-muted-foreground shadow-xs transition-colors hover:bg-accent hover:text-foreground">
+                        <Search className="size-4" />
+                        <span className="flex-1 text-left">搜索…</span>
+                        <kbd className="pointer-events-none inline-flex h-5 items-center gap-1 rounded border bg-muted px-1.5 font-mono text-[10px] font-medium">⌘K</kbd>
+                    </button>
+                </div>
+                <nav className="flex-1 overflow-y-auto px-3 pb-4">
+                    {navSections.map((sec) => (
+                        <div key={sec.label} className="mt-4 first:mt-2">
+                            <div className="px-2 pb-1.5 text-[11px] font-medium tracking-wider text-muted-foreground/80 uppercase">{sec.label}</div>
+                            <div className="space-y-0.5">
+                                {sec.items.map((it) => {
+                                    const Icon = it.icon;
+                                    const active = view === it.view;
+                                    return <button key={it.view} onClick={() => setView(it.view)}
+                                        className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-sm transition-colors ${active
+                                            ? 'bg-sidebar-accent font-medium text-sidebar-accent-foreground shadow-[inset_0_0_0_1px_var(--sidebar-border)]'
+                                            : 'text-foreground/70 hover:bg-sidebar-accent/60 hover:text-foreground'}`}>
+                                        <Icon className={`size-4 shrink-0 ${active ? 'text-primary' : 'text-muted-foreground'}`} />
+                                        <span className="truncate">{it.label}</span>
+                                    </button>;
+                                })}
+                            </div>
+                        </div>
+                    ))}
+                </nav>
+                <Separator />
+                <div className="flex items-center gap-3 p-4">
+                    <Avatar className="size-9">
+                        <AvatarFallback className="bg-primary/10 text-sm font-semibold text-primary">
+                            {(user.displayName || user.email || '?').slice(0, 1).toUpperCase()}
+                        </AvatarFallback>
+                    </Avatar>
+                    <div className="min-w-0 flex-1">
+                        <div className="truncate text-sm font-medium">{user.displayName || user.email}</div>
+                        <div className="truncate text-xs text-muted-foreground">{user.email} · {user.role}</div>
+                    </div>
+                    <button aria-label="切换深色模式" onClick={() => setDark(!dark)}
+                        className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground">
+                        {dark ? <Sun className="size-4" /> : <Moon className="size-4" />}
+                    </button>
+                    <button aria-label="登出" onClick={async () => {
+                        await api('/admin-api/v1/auth/logout', { method: 'POST', body: {} }).catch(() => {});
+                        localStorage.removeItem('cms-token'); setUser(null);
+                    }} className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground">
+                        <LogOut className="size-4" />
+                    </button>
+                </div>
             </aside>
-            <main className="min-w-0 flex-1 p-6">{renderView()}</main>
+            <main className="min-w-0 flex-1">
+                <div className="mx-auto w-full max-w-[1180px] px-8 py-8">{renderView()}</div>
+            </main>
         </div>
         <CommandPalette open={palette} onOpenChange={setPalette}
-            items={nav.map(([v, t]) => ({ value: v, label: t }))}
+            items={nav.map((it) => ({ value: it.view, label: it.label, icon: <it.icon className="size-4" /> }))}
             onRun={(it: Json) => setView(it.value)} />
         <Toasts />
     </div>;

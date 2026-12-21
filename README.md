@@ -89,13 +89,14 @@ NDJSON 导入导出、模板一键安装、命令面板、深色模式。
 导出为目录插件包；已安装的生成插件存在数据库，重启自动恢复。
 配置 LLM 服务商后由模型生成（校验失败自动修复一轮，再回退模拟模板）。
 
-## 后台 UI（vercel-labs/ui）
+## 后台 UI（shadcn/ui）
 
-后台基于 `@ui-sdk/react` + `@ui-sdk/core`（beta）重构：Button/Input/Textarea/
-Select/Checkbox/Switch/Tabs/Toast/Command/Dialog 全部换成 ui-sdk 组件，
-键盘导航、焦点管理、ARIA、弹窗行为由 ui-sdk 提供；外观走 Tailwind +
-`@ui-sdk/core/web.css` 的 `--ui-*` tokens（indigo 主题、深色跟随 .dark）。
-适配层 `app/resources/js/components/ui.tsx`，命令面板为 Dialog+Command，
-通知为 Toast，并接入 createAgent + WebMCP（registerTools），
-浏览器 agent 可按名称找到并操作控件（危险步骤需真人确认）。
-测试：`cd app && npx vitest run resources/js/components/ui.test.tsx`。
+后台基于 shadcn/ui（new-york 风格，zinc 中性色 + indigo 主色）全面设计：
+组件源码在 `app/resources/js/components/ui/`（Button/Input/Select/Tabs/
+Checkbox/Switch/Dialog/Command/Badge/Avatar/Card/Table 等，Radix 原语 +
+cva 变体 + lucide 图标），设计令牌是 `app/resources/css/app.css` 里的
+CSS 变量（深色跟随 .dark），配置见 `app/components.json`，可用 shadcn CLI
+继续加组件。页面适配层 `app/resources/js/components/kit.tsx`
+（Btn/TextInput/SelectBox/TabsBar/CommandPalette/Toasts，Toast 为 sonner）。
+侧边栏按 概览/内容/AI 与接入/站点 分组，⌘K 命令面板带图标。
+测试：`cd app && npx vitest run resources/js/components/kit.test.tsx`。
