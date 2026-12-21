@@ -13,7 +13,7 @@ use serde_json::{json, Value as Json};
 pub struct Cms {
 pub kernel: Arc<Kernel>,
 pub db: Arc<Mutex<Json>>,
-data_file: PathBuf,
+pub storage: Arc<crate::storage::Storage>,
 }
 
 static CMS: OnceLock<Arc<Cms>> = OnceLock::new();
@@ -63,50 +63,38 @@ json!({
 
 impl Cms {
 fn init() -> Self {
-let data_file = std::env::var("CMS_DATA")
-.map(PathBuf::from)
-.unwrap_or_else(|_| workspace_root().join("app/storage/cms.json"));
-let db_value = std::fs::read_to_string(&data_file)
-.ok()
-.and_then(|s| serde_json::from_str(&s).ok())
-.unwrap_or_else(seed_db);
-let mut db_value = db_value;
+let root = workspace_root();
+let storage = Arc::new(crate::storage::Storage::from_env(&root));
+eprintln!("[cms] storage: {}", storage.describe());
+let mut db_value = storage.load(&root).unwrap_or_else(seed_db);
 crate::full::ensure_db(&mut db_value);
+crate::ai::ensure_ai(&mut db_value);
 let db = Arc::new(Mutex::new(db_value));
 let kernel = Kernel::new();
 let cms = Self {
 kernel: kernel.clone(),
 db: db.clone(),
-data_file,
+storage,
 };
+cms.save();
 cms.register_bundles();
 cms.load_sandbox_plugins();
 cms
 }
 
 pub fn save(&self) {
-if let Some(dir) = self.data_file.parent() {
-let _ = std::fs::create_dir_all(dir);
-}
-let tmp = self.data_file.with_extension("json.tmp");
-if std::fs::write(&tmp, self.db.lock().unwrap().to_string()).is_ok() {
-let _ = std::fs::rename(&tmp, &self.data_file);
-}
+let snapshot = self.db.lock().unwrap().clone();
+self.storage.save(&snapshot);
 }
 
 fn register_bundles(&self) {
 let kernel = self.kernel.clone();
 let db = self.db.clone();
 let save_db = db.clone();
-let data_file = self.data_file.clone();
+let storage = self.storage.clone();
 let save = Arc::new(move || {
-if let Some(dir) = data_file.parent() {
-let _ = std::fs::create_dir_all(dir);
-}
-let tmp = data_file.with_extension("json.tmp");
-if std::fs::write(&tmp, save_db.lock().unwrap().to_string()).is_ok() {
-let _ = std::fs::rename(&tmp, &data_file);
-}
+let snapshot = save_db.lock().unwrap().clone();
+storage.save(&snapshot);
 });
 
 // ---- 第一方 bundle：内容引擎 ----
@@ -296,12 +284,38 @@ manifest("core.ai", &["ctx.ai"], &["ctx.content", "ctx.tools"], &["ai:generate"]
 "native",
 Arc::new(move |ctx: &mut PluginCtx| {
 ctx.provide("ctx.ai");
-ctx.register_tool("ai.generate", "write", "ai:generate", "AI 文本生成（模拟 provider）",
-Arc::new(|params, _actor| {
+let (db_ai, save_ai) = (db2.clone(), save2.clone());
+ctx.register_tool("ai.generate", "write", "ai:generate", "AI 文本生成（已配置服务商走真实调用）",
+Arc::new(move |params, _actor| {
+let (db, save) = (db_ai.clone(), save_ai.clone());
 Box::pin(async move {
 let prompt = params["prompt"].as_str()
-.or_else(|| params["task"].as_str()).unwrap_or("");
-Ok(json!({"text": format!("已处理：{}", prompt.chars().take(80).collect::<String>())}))
+.or_else(|| params["task"].as_str()).unwrap_or("").to_string();
+let system = params["system"].as_str().unwrap_or("你是 CMS 内容助手，回答简洁准确。").to_string();
+let provider = {
+let guard = db.lock().unwrap();
+crate::ai::active_provider(&guard, params["providerId"].as_str())
+};
+match provider {
+Some(provider) => {
+let messages = json!([
+{"role": "system", "content": system},
+{"role": "user", "content": prompt}]);
+let result = crate::ai::chat(&provider, &messages).await?;
+{
+let mut guard = db.lock().unwrap();
+crate::ai::record_usage(&mut guard, &result, "ai.generate");
+}
+save();
+Ok(json!({"text": result.text, "provider": result.provider_name,
+"model": result.model,
+"usage": {"promptTokens": result.prompt_tokens,
+"completionTokens": result.completion_tokens}}))
+}
+None => Ok(json!({
+"text": format!("（未配置 AI 服务商，模拟）已处理：{}", prompt.chars().take(80).collect::<String>()),
+"provider": null, "mock": true})),
+}
 })
 }));
 let (db, save, kernel) = (db2.clone(), save2.clone(), kernel2.clone());
@@ -309,14 +323,58 @@ ctx.register_tool("ai.generate_page", "write", "ai:generate", "聊天生成 Sche
 Arc::new(move |params, _actor| {
 let (db, save, kernel) = (db.clone(), save.clone(), kernel.clone());
 Box::pin(async move {
-let schema = schema_ui::generate_schema(params["prompt"].as_str().unwrap_or(""));
+let prompt = params["prompt"].as_str().unwrap_or("").to_string();
 let tools = tool_infos(&kernel);
+let tool_names: Vec<String> = tools.keys().cloned().collect();
+let provider = {
+let guard = db.lock().unwrap();
+crate::ai::active_provider(&guard, params["providerId"].as_str())
+};
+let mut source = "mock";
+let mut schema = schema_ui::generate_schema(&prompt);
+if let Some(provider) = provider {
+let system = format!(
+"你是 CMS 后台页面生成器。只输出 JSON，不要解释。Schema 结构：\
+{{\"schemaVersion\":1,\"id\":\"ai-page\",\"title\":\"标题\",\"slot\":\"admin.page\",\
+\"data\":{{\"summary\":{{\"query\":\"工具名\",\"params\":{{}}}}}},\
+\"layout\":{{\"type\":\"stack\",\"children\":[...]}}}}。\
+可用组件：stack/grid/card/text/divider/alert/stat-row/progress/list/table/chart/button。\
+绑定用 $data.<data键>.<字段>。可用工具：{}。\
+table 组件：{{\"type\":\"table\",\"source\":\"$data.x.items\",\"columns\":[{{\"field\":\"name\",\"label\":\"名称\"}}]}}。\
+stat-row：{{\"type\":\"stat-row\",\"items\":[{{\"label\":\"总数\",\"value\":\"$data.x.total\"}}]}}。\
+text：{{\"type\":\"text\",\"value\":\"文字\"}}，alert：{{\"type\":\"alert\",\"value\":\"提示\"}}。",
+tool_names.join(", "));
+let messages = json!([
+{"role": "system", "content": system},
+{"role": "user", "content": prompt}]);
+match crate::ai::chat(&provider, &messages).await {
+Ok(result) => {
+{
+let mut guard = db.lock().unwrap();
+crate::ai::record_usage(&mut guard, &result, "ai.generate_page");
+}
+let cleaned = result.text.trim()
+.trim_start_matches("```json").trim_start_matches("```")
+.trim_end_matches("```").trim().to_string();
+if let Ok(parsed) = serde_json::from_str::<Json>(&cleaned) {
+if schema_ui::validate(&parsed, &tools).is_ok() {
+schema = parsed;
+source = "llm";
+}
+}
+}
+Err(e) => {
+eprintln!("[cms] AI 生成页面失败，回退模拟: {e}");
+}
+}
+}
 let nodes = schema_ui::validate(&schema, &tools)
 .map_err(|issues| format!("生成页面未通过校验: {issues:?}"))?;
 db.lock().unwrap()["generatedPages"].as_array_mut().unwrap()
-.push(json!({"schema": schema.clone()}));
+.push(json!({"schema": schema.clone(), "source": source}));
 save();
-Ok(json!({"schema": schema, "validation": {"ok": true, "nodes": nodes}}))
+Ok(json!({"schema": schema, "source": source,
+"validation": {"ok": true, "nodes": nodes}}))
 })
 }));
 Ok(())
@@ -337,9 +395,9 @@ Ok(())
 fn gateway(&self) -> Gateway {
 let kernel = self.kernel.clone();
 let db = self.db.clone();
-let data_file = self.data_file.clone();
+let storage = self.storage.clone();
 Arc::new(move |manifest: Manifest, method: String, params: Json, role: String| {
-let (kernel, db, data_file) = (kernel.clone(), db.clone(), data_file.clone());
+let (kernel, db, storage) = (kernel.clone(), db.clone(), storage.clone());
 Box::pin(async move {
 let actor = Actor {
 label: format!("plugin:{}", manifest.id),
@@ -358,10 +416,10 @@ guard["kv"][&manifest.id] = json!({});
 guard["kv"][&manifest.id][params["key"].as_str().unwrap_or("")] =
 params["value"].clone();
 }
-if let Some(dir) = data_file.parent() {
-let _ = std::fs::create_dir_all(dir);
+{
+let snapshot = db.lock().unwrap().clone();
+storage.save(&snapshot);
 }
-let _ = std::fs::write(&data_file, db.lock().unwrap().to_string());
 Ok(json!({"ok": true}))
 }
 "log" => {

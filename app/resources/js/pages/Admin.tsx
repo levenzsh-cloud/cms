@@ -101,14 +101,14 @@ function SchemaNode({ node, scope, role, refresh, notify }: Json) {
                 <li key={i}>{typeof it === 'object' ? Object.values(it).join(' · ') : String(it)}</li>)}</ul>;
         }
         case 'table': {
-            const rows = resolve(node.rows, scope) || [];
+            const rows = resolve(node.rows || node.source, scope) || [];
             const cols = node.columns || [];
             return <div className="overflow-auto"><table className="w-full text-sm"><thead><tr>
-                {cols.map((c: Json, i: number) => <th key={i} className="border-b px-2 py-1 text-left">{c.label || c.key}</th>)}
-                {node.rowActions && <th className="border-b" />}</tr></thead>
+                {cols.map((c: Json, i: number) => <th key={i} className="border-b px-2 py-1 text-left">{c.label || c.key || c.field}</th>)}
+                {(node.rowActions || node.rowAction) && <th className="border-b" />}</tr></thead>
                 <tbody>{rows.map((row: Json, i: number) => <tr key={i}>
-                    {cols.map((c: Json, j: number) => <td key={j} className="border-b px-2 py-1">{String(row[c.key] ?? '—')}</td>)}
-                    {node.rowActions && <td className="border-b px-2 py-1">{node.rowActions.map((a: Json, k: number) => (
+                    {cols.map((c: Json, j: number) => <td key={j} className="border-b px-2 py-1">{String(row[c.key || c.field] ?? '—')}</td>)}
+                    {(node.rowActions || node.rowAction) && <td className="border-b px-2 py-1">{(node.rowActions || [node.rowAction]).map((a: Json, k: number) => (
                         <button key={k} className={btn} disabled={busy} onClick={async () => {
                             if (a.confirm && !confirm(a.confirm)) return;
                             setBusy(true);
@@ -142,7 +142,9 @@ function SchemaPage({ schema, role, notify }: Json) {
     const [data, setData] = useState<Json>({});
     const load = useCallback(async () => {
         const out: Json = {};
-        for (const q of schema?.queries || []) {
+        const queries = schema?.queries
+            || Object.entries(schema?.data || {}).map(([key, q]: Json) => ({ key, tool: q.query, params: q.params }));
+        for (const q of queries) {
             try { out[q.key] = await callTool(q.tool, q.params || {}, role); }
             catch (e: Json) { out[q.key] = { error: e.message }; }
         }
@@ -150,7 +152,7 @@ function SchemaPage({ schema, role, notify }: Json) {
     }, [schema, role]);
     useEffect(() => { load(); }, [load]);
     if (!schema) return null;
-    return <SchemaNode node={schema.root || schema} scope={{ data }} role={role} refresh={load} notify={notify} />;
+    return <SchemaNode node={schema.layout || schema.root || schema} scope={{ data }} role={role} refresh={load} notify={notify} />;
 }
 
 /* ---------- 动态字段编辑器（19 种字段类型） ---------- */
@@ -1250,19 +1252,118 @@ function Plugins({ composition, role, notify, refreshComposition }: Json) {
 function AiGenerate({ role, notify }: Json) {
     const [promptText, setPromptText] = useState('做一个产品库存看板');
     const [schema, setSchema] = useState<Json>(null);
+    const [providers, setProviders] = useState<Json[]>([]);
+    const [presets, setPresets] = useState<Json[]>([]);
+    const [defaultId, setDefaultId] = useState('');
+    const [usage, setUsage] = useState<Json>(null);
+    const [form, setForm] = useState<Json>({ id: '', name: '', type: 'openai-compatible',
+        baseUrl: '', model: '', apiKey: '', apiKeyEnv: '', temperature: 0.7, maxTokens: 4096 });
+    const [chatPrompt, setChatPrompt] = useState('为人体工学椅写一句外贸英文卖点');
+    const [chatReply, setChatReply] = useState('');
+    const load = useCallback(async () => {
+        try {
+            const d = await api('/admin-api/v1/ai/providers');
+            setProviders(d.items || []); setPresets(d.presets || []);
+            setDefaultId(d.defaultProviderId || '');
+            setUsage(await api('/admin-api/v1/ai/usage'));
+        } catch (e: Json) { notify(e.message); }
+    }, []);
+    useEffect(() => { load(); }, [load]);
+    const applyPreset = (preset: Json) => setForm({ ...form, id: preset.id, name: preset.name,
+        type: preset.type, baseUrl: preset.baseUrl, model: preset.model, apiKeyEnv: preset.apiKeyEnv });
     return <div className="space-y-4">
-        <h1 className="text-2xl font-bold">AI 生成页面</h1>
-        <p className="text-sm text-slate-500">聊天生成 Schema UI 页面：AI 是作者不是特权通道，生成物过同一校验器与权限复检。</p>
-        <div className="flex gap-2">
-            <input className={input} value={promptText} onChange={(e) => setPromptText(e.target.value)} />
-            <button className={primary} onClick={async () => {
+        <h1 className="text-2xl font-bold">AI 服务商与生成</h1>
+        <div className={card}>
+            <h2 className="mb-3 font-semibold">服务商配置</h2>
+            <div className="mb-3 flex flex-wrap gap-2">
+                {presets.map((p: Json) => <button key={p.id} className={btn} onClick={() => applyPreset(p)}>{p.name}</button>)}
+            </div>
+            <div className="grid gap-3 md:grid-cols-3">
+                {[['id', 'ID'], ['name', '名称'], ['baseUrl', 'Base URL'], ['model', '模型'],
+                  ['apiKey', 'API Key（留空用环境变量）'], ['apiKeyEnv', 'Key 环境变量名']]
+                    .map(([k, t]) => <div key={k}><label className={label}>{t}</label>
+                        <input className={input} type={k === 'apiKey' ? 'password' : 'text'} value={form[k] || ''}
+                            onChange={(e) => setForm({ ...form, [k]: e.target.value })} /></div>)}
+                <div><label className={label}>协议</label>
+                    <select className={input} value={form.type} onChange={(e) => setForm({ ...form, type: e.target.value })}>
+                        <option value="openai-compatible">OpenAI 兼容</option>
+                        <option value="anthropic">Anthropic</option></select></div>
+                <div><label className={label}>Temperature</label>
+                    <input type="number" step="0.1" className={input} value={form.temperature}
+                        onChange={(e) => setForm({ ...form, temperature: Number(e.target.value) })} /></div>
+                <div><label className={label}>Max Tokens</label>
+                    <input type="number" className={input} value={form.maxTokens}
+                        onChange={(e) => setForm({ ...form, maxTokens: Number(e.target.value) })} /></div>
+            </div>
+            <button className={`${primary} mt-3`} onClick={async () => {
                 try {
-                    const r = await callTool('ai.generate_page', { prompt: promptText }, role);
-                    setSchema(r.schema); notify(`已生成（${r.validation.nodes} 节点，校验通过）`);
+                    const exists = providers.some((p) => p.id === form.id);
+                    if (exists) await api(`/admin-api/v1/ai/providers/${form.id}`, { method: 'PATCH', body: form });
+                    else await api('/admin-api/v1/ai/providers', { method: 'POST', body: form });
+                    notify('服务商已保存'); load();
                 } catch (e: Json) { notify(e.message); }
-            }}>生成</button>
+            }}>保存服务商</button>
+            <div className="mt-4 space-y-2">
+                {providers.map((p: Json) => <div key={p.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 p-3 dark:border-slate-800">
+                    <div>
+                        <span className="font-medium">{p.name}</span>
+                        {defaultId === p.id && <span className="ml-2 rounded-full bg-emerald-100 px-2 py-0.5 text-xs text-emerald-700">默认</span>}
+                        <div className="text-xs text-slate-500">{p.baseUrl} · {p.model} · Key {p.hasKey ? p.apiKeyMasked : '未配置'}</div>
+                    </div>
+                    <div className="flex gap-1">
+                        <button className={btn} onClick={() => setForm({ ...form, ...p, apiKey: '' })}>编辑</button>
+                        <button className={btn} onClick={async () => {
+                            try {
+                                const r = await api(`/admin-api/v1/ai/providers/${p.id}/test`, { method: 'POST', body: {} });
+                                notify(`连接成功：${r.model} 回复「${r.reply}」`);
+                            } catch (e: Json) { notify(e.message); }
+                        }}>测试连接</button>
+                        {defaultId !== p.id && <button className={btn} onClick={async () => {
+                            await api(`/admin-api/v1/ai/providers/${p.id}`, { method: 'PATCH', body: { isDefault: true } });
+                            load(); notify('已设为默认');
+                        }}>设为默认</button>}
+                        <button className={danger} onClick={async () => {
+                            await api(`/admin-api/v1/ai/providers/${p.id}`, { method: 'DELETE' }); load();
+                        }}>删除</button>
+                    </div>
+                </div>)}
+                {!providers.length && <div className="text-sm text-slate-400">
+                    未配置服务商时 AI 走模拟；也可设环境变量 AI_BASE_URL / AI_API_KEY / AI_MODEL。</div>}
+            </div>
+            {usage && <div className="mt-3 text-sm text-slate-500">
+                用量：{usage.calls} 次调用 · prompt {usage.totalPromptTokens} tokens · completion {usage.totalCompletionTokens} tokens</div>}
         </div>
-        {schema && <div className={card}><SchemaPage schema={schema} role={role} notify={notify} /></div>}
+        <div className={card}>
+            <h2 className="mb-3 font-semibold">AI 对话测试</h2>
+            <div className="flex gap-2">
+                <input className={input} value={chatPrompt} onChange={(e) => setChatPrompt(e.target.value)} />
+                <button className={primary} onClick={async () => {
+                    try {
+                        const r = await api('/admin-api/v1/ai/chat', { method: 'POST', body: { prompt: chatPrompt } });
+                        setChatReply(`${r.text}\n\n— ${r.provider} / ${r.model}（${r.usage.promptTokens}+${r.usage.completionTokens} tokens）`);
+                        load();
+                    } catch (e: Json) { notify(e.message); }
+                }}>发送</button>
+            </div>
+            {chatReply && <pre className="mt-3 whitespace-pre-wrap rounded bg-slate-50 p-3 text-sm dark:bg-slate-800">{chatReply}</pre>}
+        </div>
+        <div className={card}>
+            <h2 className="mb-2 font-semibold">AI 生成页面</h2>
+            <p className="mb-3 text-sm text-slate-500">聊天生成 Schema UI 页面：配置服务商后由 LLM 生成，生成物过同一校验器与权限复检；未配置时走模拟生成。</p>
+            <div className="flex gap-2">
+                <input className={input} value={promptText} onChange={(e) => setPromptText(e.target.value)} />
+                <button className={primary} onClick={async () => {
+                    try {
+                        const r = await callTool('ai.generate_page', { prompt: promptText }, role);
+                        setSchema(r.schema);
+                        notify(`已生成（${r.source === 'llm' ? 'LLM' : '模拟'}，${r.validation.nodes} 节点，校验通过）`);
+                        load();
+                    } catch (e: Json) { notify(e.message); }
+                }}>生成</button>
+            </div>
+            {schema && <div className="mt-4"><SchemaPage schema={schema} role={role} notify={notify} /></div>}
+        </div>
     </div>;
 }
 
@@ -1372,7 +1473,7 @@ export default function Admin(props: Json) {
         items.push(['media', '🖼 媒体库'], ['schema', '🧩 内容模型'], ['team', '👥 团队'],
             ['agents', '🤖 AI Agents'], ['api-keys', '🔑 API Keys'], ['visibility', '🔎 Visibility'],
             ['operations', '🛠 运维'], ['settings', '⚙️ 站点设置'], ['plugins', '🔌 插件'],
-            ['ai', '✨ AI 生成'], ['account', '👤 账号']);
+            ['ai', '✨ AI 服务商'], ['account', '👤 账号']);
         return items;
     }, [schema]);
 

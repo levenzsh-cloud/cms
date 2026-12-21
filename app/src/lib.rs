@@ -1,6 +1,8 @@
 mod app;
 pub mod cms;
+pub mod ai;
 pub mod full;
+pub mod storage;
 pub mod config;
 mod console;
 pub mod events;

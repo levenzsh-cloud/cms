@@ -44,8 +44,7 @@ cp .env.example .env             # 首次运行必须
 cargo test -p cms-kernel         # 微内核测试（在仓库根目录）
 ```
 
-后台可切换 admin / editor / viewer 验证权限；发布文章触发 SEO 插件钩子；
-禁用插件看其页面与 Tool 消失；输入「做一个产品库存看板」AI 生成页面。
+首次打开后台会引导创建 Owner 账号（可设 `CMS_SETUP_TOKEN` 保护首装），之后登录进入完整后台。
 
 MCP：`POST /mcp`，`Authorization: Bearer demo-write`（demo-read / demo-admin）。
 
@@ -55,3 +54,29 @@ MCP：`POST /mcp`，`Authorization: Bearer demo-write`（demo-read / demo-admin�
 Lumen 沙箱，只有 `ctx`：`ctx.content.*`、`ctx.kv.*`（插件私有）、
 `ctx.ai.generate`、`ctx.tools.call`、`ctx.log`，全部经宿主能力复检。
 参考 `plugins/seo-audit` 与 `examples/multilingual-check`。
+
+
+## 完整 CMS 功能
+
+功能面参考 OvertCMS（Apache-2.0）重新实现，映射见 `docs/OVERT-MAPPING.md`：
+三平面（Admin/Agent/Delivery + MCP + sitemap/robots/rss/llms）、多站点、
+PostType/块组件/19 种字段/instruction 覆盖率、条目双快照五状态/版本 diff/
+批量/预览 token/自动 301、媒体库、Schema Studio、团队邀请、5 角色 RBAC、
+API key 预设 + agent 熔断、Webhook/重定向/审计、Visibility SEO/AEO、
+NDJSON 导入导出、模板一键安装、命令面板、深色模式。
+
+## AI 服务商与数据库
+
+- **AI 服务商**：后台「AI 服务商」页配置多个服务商（预设 DeepSeek/OpenAI/通义/
+  Moonshot/Anthropic/Ollama/自定义 OpenAI 兼容），可测试连接、设默认、看用量；
+  密钥只回掩码，支持 `apiKeyEnv` 引用环境变量；也可纯环境变量
+  `AI_BASE_URL/AI_API_KEY/AI_MODEL`。配置后 `ai.generate`、AI 对话、
+  AI 生成页面走真实 LLM（生成物仍过 Schema 校验器），未配置回退模拟。
+- **数据库双后端**：默认 SQLite `app/storage/cms.db`；设
+  `CMS_DATABASE_URL=postgres://user:pass@host:5432/db` 切 PostgreSQL，
+  或 `sqlite:///path.db` 指定路径。实体落关系表（sites/post_types/components/
+  entries/media/users/api_keys/redirects/webhooks/audit_logs，索引列 + data
+  JSON/JSONB），杂项状态落 `cms_state`。旧 `cms.json` 首次启动自动迁移。
+
+后置：MFA/Passkey/OIDC、Yjs 实时协作、Redis/S3。本地演示可用 `x-role: admin`
+头调用工具 API，生产部署应移除该回退。

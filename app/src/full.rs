@@ -1444,9 +1444,10 @@ async fn admin(
                 "version": "0.2.0", "kernel": "Laravel for Rust 0.4",
                 "pluginRuntime": "Lumen (sandbox process)",
                 "planes": ["admin", "agent", "delivery", "mcp"],
-                "storage": "json-file (DB 接入后置)",
+                "storage": cms.storage.describe(),
                 "mediaStorage": "local dataUrl",
                 "auth": {"password": true, "mfa": false, "passkey": false, "oidc": false},
+                "ai": {"providersConfigured": cms.db.lock().unwrap()["aiSettings"]["providers"].as_array().map(|a| a.len()).unwrap_or(0)},
                 "collab": false
             }));
         }
@@ -1491,6 +1492,11 @@ async fn admin(
             return created(site);
         }
         _ => {}
+    }
+
+    // ---- AI 服务商配置 ----
+    if parts.first().map(|s| s.as_str()) == Some("ai") {
+        return ai_api(cms, method, &parts[1..], body, auth).await;
     }
 
     // ---- 站点作用域 ----
@@ -2573,6 +2579,149 @@ fn media_api(
                 Some(m) => ok(m.clone()),
                 None => fail(404, "not_found", "媒体不存在"),
             }
+        }
+        _ => fail(404, "not_found", "路由不存在"),
+    }
+}
+
+
+async fn ai_api(cms: &Cms, method: &str, parts: &[String], body: &Json, auth: &Auth) -> Resp {
+    match (method, parts) {
+        ("GET", [p]) if p == "presets" => ok(json!({"items": crate::ai::provider_presets()})),
+        ("GET", [p]) if p == "providers" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            crate::ai::ensure_ai(&mut db);
+            let items: Vec<Json> = db["aiSettings"]["providers"].as_array().cloned()
+                .unwrap_or_default().iter().map(crate::ai::mask_provider).collect();
+            ok(json!({"items": items,
+                      "defaultProviderId": db["aiSettings"]["defaultProviderId"],
+                      "presets": crate::ai::provider_presets()}))
+        }
+        ("POST", [p]) if p == "providers" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            crate::ai::ensure_ai(&mut db);
+            let id = body["id"].as_str().filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("provider-{}", rand_hex(3)));
+            if db["aiSettings"]["providers"].as_array().unwrap()
+                .iter().any(|x| x["id"] == id)
+            {
+                return fail(409, "conflict", "服务商 id 已存在");
+            }
+            let provider = json!({
+                "id": id,
+                "name": body["name"].as_str().unwrap_or("自定义"),
+                "type": body["type"].as_str().unwrap_or("openai-compatible"),
+                "baseUrl": body["baseUrl"].as_str().unwrap_or(""),
+                "model": body["model"].as_str().unwrap_or(""),
+                "apiKey": body["apiKey"].as_str().unwrap_or(""),
+                "apiKeyEnv": body["apiKeyEnv"].as_str().unwrap_or(""),
+                "temperature": body["temperature"].as_f64().unwrap_or(0.7),
+                "maxTokens": body["maxTokens"].as_i64().unwrap_or(4096),
+                "enabled": body["enabled"].as_bool().unwrap_or(true),
+            });
+            db["aiSettings"]["providers"].as_array_mut().unwrap().push(provider.clone());
+            if db["aiSettings"]["defaultProviderId"].is_null() {
+                db["aiSettings"]["defaultProviderId"] = json!(id);
+            }
+            audit(&mut db, &auth.actor, "ai.provider.create", &id, "");
+            created(crate::ai::mask_provider(&provider))
+        }
+        ("PATCH", [p, id]) if p == "providers" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            crate::ai::ensure_ai(&mut db);
+            let Some(stored) = db["aiSettings"]["providers"].as_array_mut().unwrap()
+                .iter_mut().find(|x| x["id"] == *id)
+            else { return fail(404, "not_found", "服务商不存在") };
+            for k in ["name", "type", "baseUrl", "model", "apiKeyEnv", "temperature", "maxTokens", "enabled"] {
+                if !body[k].is_null() {
+                    stored[k] = body[k].clone();
+                }
+            }
+            // apiKey 只在非空时更新（掩码回填不覆盖）
+            if let Some(k) = body["apiKey"].as_str().filter(|s| !s.is_empty() && !s.contains('…')) {
+                stored["apiKey"] = json!(k);
+            }
+            let out = crate::ai::mask_provider(stored);
+            if body["isDefault"].as_bool().unwrap_or(false) {
+                db["aiSettings"]["defaultProviderId"] = json!(id);
+            }
+            audit(&mut db, &auth.actor, "ai.provider.update", id, "");
+            ok(out)
+        }
+        ("DELETE", [p, id]) if p == "providers" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            crate::ai::ensure_ai(&mut db);
+            db["aiSettings"]["providers"] = json!(
+                db["aiSettings"]["providers"].as_array().cloned().unwrap_or_default()
+                    .into_iter().filter(|x| x["id"] != *id).collect::<Vec<_>>());
+            if db["aiSettings"]["defaultProviderId"].as_str() == Some(id.as_str()) {
+                db["aiSettings"]["defaultProviderId"] = Json::Null;
+            }
+            audit(&mut db, &auth.actor, "ai.provider.delete", id, "");
+            ok(json!({"ok": true}))
+        }
+        ("POST", [p, id, t]) if p == "providers" && t == "test" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let provider = {
+                let db = cms.db.lock().unwrap();
+                crate::ai::active_provider(&db, Some(id))
+            };
+            let Some(provider) = provider else {
+                return fail(404, "not_found", "服务商不存在或未启用");
+            };
+            let messages = json!([{"role": "user", "content": "回复 OK 两个字母即可"}]);
+            match crate::ai::chat(&provider, &messages).await {
+                Ok(r) => ok(json!({"ok": true, "provider": r.provider_name,
+                                    "model": r.model, "reply": r.text.chars().take(100).collect::<String>(),
+                                    "usage": {"promptTokens": r.prompt_tokens,
+                                              "completionTokens": r.completion_tokens}})),
+                Err(e) => fail(502, "provider_error", &e),
+            }
+        }
+        ("POST", [p]) if p == "chat" => {
+            if let Err(r) = auth.require("ai:generate") { return r; }
+            let provider = {
+                let db = cms.db.lock().unwrap();
+                crate::ai::active_provider(&db, body["providerId"].as_str())
+            };
+            let Some(provider) = provider else {
+                return fail(400, "no_provider", "未配置 AI 服务商（后台 AI 页添加，或设 AI_BASE_URL/AI_MODEL）");
+            };
+            let messages = if body["messages"].is_array() {
+                body["messages"].clone()
+            } else {
+                json!([
+                    {"role": "system", "content": body["system"].as_str().unwrap_or("你是 CMS 内容助手。")},
+                    {"role": "user", "content": body["prompt"].as_str().unwrap_or("")}])
+            };
+            match crate::ai::chat(&provider, &messages).await {
+                Ok(r) => {
+                    {
+                        let mut db = cms.db.lock().unwrap();
+                        crate::ai::record_usage(&mut db, &r, "ai.chat");
+                    }
+                    ok(json!({"text": r.text, "provider": r.provider_name, "model": r.model,
+                              "usage": {"promptTokens": r.prompt_tokens,
+                                        "completionTokens": r.completion_tokens}}))
+                }
+                Err(e) => fail(502, "provider_error", &e),
+            }
+        }
+        ("GET", [p]) if p == "usage" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let db = cms.db.lock().unwrap();
+            let usage = db["aiSettings"]["usage"].as_array().cloned().unwrap_or_default();
+            let total_prompt: i64 = usage.iter().map(|u| u["promptTokens"].as_i64().unwrap_or(0)).sum();
+            let total_completion: i64 = usage.iter().map(|u| u["completionTokens"].as_i64().unwrap_or(0)).sum();
+            ok(json!({"items": usage.iter().rev().take(50).cloned().collect::<Vec<_>>(),
+                      "totalPromptTokens": total_prompt,
+                      "totalCompletionTokens": total_completion,
+                      "calls": usage.len()}))
         }
         _ => fail(404, "not_found", "路由不存在"),
     }
