@@ -1,2 +1,6 @@
+/target
+app/node_modules
+app/public/build
+app/storage/*.json
+app/.env
 data/db.json
-node_modules/

@@ -1,0 +1,682 @@
+//! 信任微内核：服务注册表 / fiber 生命周期 / effect 账本 / 事件总线 /
+//! 能力复检 / Tool Registry / 审计。功能不在内核里，内核只管装配与信任。
+//! 对应架构文档 §14「一切皆插件 + 信任微内核」。
+
+pub mod sandbox;
+pub mod schema_ui;
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value as Json};
+
+pub type BoxFut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+pub type ToolHandler =
+    Arc<dyn Fn(Json, Actor) -> BoxFut<Result<Json, String>> + Send + Sync>;
+pub type EventListener =
+    Arc<dyn Fn(Json, Next) -> BoxFut<Result<Json, String>> + Send + Sync>;
+pub type Next = Arc<dyn Fn(Json) -> BoxFut<Result<Json, String>> + Send + Sync>;
+pub type ApplyFn = Arc<dyn Fn(&mut PluginCtx) -> Result<(), String> + Send + Sync>;
+
+#[derive(Clone, Debug)]
+pub struct Actor {
+    pub label: String,
+    pub role: String,
+    pub user_caps: Vec<String>,
+    pub plugin_caps: Option<Vec<String>>,
+}
+
+impl Actor {
+    pub fn user(role: &str) -> Self {
+        Self {
+            label: format!("user:{role}"),
+            role: role.to_string(),
+            user_caps: role_caps(role).iter().map(|s| s.to_string()).collect(),
+            plugin_caps: None,
+        }
+    }
+}
+
+pub fn role_caps(role: &str) -> &'static [&'static str] {
+    match role {
+        "admin" => &[
+            "content:read", "content:write", "content:publish", "inquiry:read",
+            "inquiry:write", "settings:write", "ai:generate", "plugin:manage",
+        ],
+        "editor" => &[
+            "content:read", "content:write", "inquiry:read", "inquiry:write",
+            "ai:generate",
+        ],
+        _ => &["content:read", "inquiry:read"],
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Manifest {
+    pub id: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub entry: Option<String>,
+    #[serde(default)]
+    pub provides: Vec<String>,
+    #[serde(default)]
+    pub requires: Vec<String>,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default)]
+    pub contributes: Contributes,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Contributes {
+    #[serde(default)]
+    pub hooks: Vec<HookContrib>,
+    #[serde(default)]
+    pub tools: Vec<ToolContrib>,
+    #[serde(default)]
+    pub pages: Vec<Json>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HookContrib {
+    pub event: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolContrib {
+    pub name: String,
+    pub risk: String,
+    pub cap: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum FiberState {
+    Pending,
+    Loading,
+    Active,
+    Unloading,
+    Disposed,
+    Failed,
+}
+
+pub struct ToolDef {
+    pub risk: String,
+    pub cap: String,
+    pub description: String,
+    pub owner: String,
+    pub handler: ToolHandler,
+}
+
+struct Effect {
+    label: String,
+    dispose: Box<dyn FnOnce() + Send>,
+}
+
+struct Fiber {
+    manifest: Manifest,
+    apply: ApplyFn,
+    trust: String,
+    state: FiberState,
+    effects: Vec<Effect>,
+    error: Option<String>,
+}
+
+struct EventDef {
+    mode: String,
+    listeners: Vec<(String, EventListener)>,
+}
+
+#[derive(Default)]
+struct State {
+    services: HashMap<String, String>, // ctx key -> provider plugin id
+    fibers: HashMap<String, Fiber>,
+    fiber_order: Vec<String>,
+    events: HashMap<String, EventDef>,
+    tools: HashMap<String, Arc<ToolDef>>,
+    pages: HashMap<String, (String, Json)>, // "plugin/page" -> (plugin, schema)
+    audit: Vec<Json>,
+}
+
+pub struct Kernel {
+    state: Mutex<State>,
+}
+
+/// 插件装配上下文：一切注册都登记为可逆 effect。
+pub struct PluginCtx {
+    plugin_id: String,
+    effects: Vec<Effect>,
+    services: Vec<String>,
+    tools: Vec<(String, Arc<ToolDef>)>,
+    pages: Vec<(String, Json)>,
+    listeners: Vec<(String, EventListener)>,
+    event_defs: Vec<(String, String)>,
+    kernel: Arc<Kernel>,
+}
+
+impl PluginCtx {
+    pub fn kernel(&self) -> Arc<Kernel> {
+        self.kernel.clone()
+    }
+    pub fn provide(&mut self, key: &str) {
+        self.services.push(key.to_string());
+    }
+    pub fn define_event(&mut self, name: &str, mode: &str) {
+        self.event_defs.push((name.to_string(), mode.to_string()));
+    }
+    pub fn on(&mut self, event: &str, listener: EventListener) {
+        self.listeners.push((event.to_string(), listener));
+    }
+    pub fn register_tool(&mut self, name: &str, risk: &str, cap: &str, desc: &str, handler: ToolHandler) {
+        self.tools.push((
+            name.to_string(),
+            Arc::new(ToolDef {
+                risk: risk.to_string(),
+                cap: cap.to_string(),
+                description: desc.to_string(),
+                owner: self.plugin_id.clone(),
+                handler,
+            }),
+        ));
+    }
+    pub fn register_page(&mut self, schema: Json) {
+        let page_id = schema["id"].as_str().unwrap_or("page").to_string();
+        self.pages.push((format!("{}/{page_id}", self.plugin_id), schema));
+    }
+    pub fn effect(&mut self, label: &str, dispose: impl FnOnce() + Send + 'static) {
+        self.effects.push(Effect {
+            label: label.to_string(),
+            dispose: Box::new(dispose),
+        });
+    }
+}
+
+impl Kernel {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(State::default()),
+        })
+    }
+
+    pub fn audit(&self, actor: &str, action: &str, detail: &str, ok: bool) {
+        let mut st = self.state.lock().unwrap();
+        st.audit.push(json!({
+            "at": chrono_now(), "actor": actor, "action": action,
+            "detail": detail, "ok": ok,
+        }));
+        if st.audit.len() > 500 {
+            st.audit.remove(0);
+        }
+    }
+    pub fn audit_log(&self) -> Vec<Json> {
+        self.state.lock().unwrap().audit.clone()
+    }
+
+    pub fn register_plugin(
+        self: &Arc<Self>,
+        manifest: Manifest,
+        trust: &str,
+        apply: ApplyFn,
+    ) -> FiberState {
+        let id = manifest.id.clone();
+        {
+            let mut st = self.state.lock().unwrap();
+            if !st.fibers.contains_key(&id) {
+                st.fiber_order.push(id.clone());
+            }
+            st.fibers.insert(
+                id.clone(),
+                Fiber {
+                    manifest,
+                    apply,
+                    trust: trust.to_string(),
+                    state: FiberState::Pending,
+                    effects: Vec::new(),
+                    error: None,
+                },
+            );
+        }
+        self.try_activate(&id);
+        self.fiber_state(&id)
+    }
+
+    pub fn fiber_state(&self, id: &str) -> FiberState {
+        self.state
+            .lock()
+            .unwrap()
+            .fibers
+            .get(id)
+            .map(|f| f.state)
+            .unwrap_or(FiberState::Disposed)
+    }
+
+    fn deps_ready(&self, st: &State, requires: &[String]) -> bool {
+        requires.iter().all(|k| st.services.contains_key(k))
+    }
+
+    fn try_activate(self: &Arc<Self>, id: &str) {
+        let apply = {
+            let mut st = self.state.lock().unwrap();
+            let requires = match st.fibers.get(id) {
+                Some(f) if !matches!(f.state, FiberState::Active | FiberState::Loading) => {
+                    f.manifest.requires.clone()
+                }
+                _ => return,
+            };
+            if !self.deps_ready(&st, &requires) {
+                if let Some(f) = st.fibers.get_mut(id) {
+                    f.state = FiberState::Pending;
+                }
+                return;
+            }
+            let fiber = st.fibers.get_mut(id).unwrap();
+            fiber.state = FiberState::Loading;
+            fiber.apply.clone()
+        };
+        let mut ctx = PluginCtx {
+            plugin_id: id.to_string(),
+            effects: Vec::new(),
+            services: Vec::new(),
+            tools: Vec::new(),
+            pages: Vec::new(),
+            listeners: Vec::new(),
+            event_defs: Vec::new(),
+            kernel: self.clone(),
+        };
+        match apply(&mut ctx) {
+            Ok(()) => {
+                let mut st = self.state.lock().unwrap();
+                for (name, mode) in ctx.event_defs {
+                    st.events.entry(name).or_insert(EventDef {
+                        mode,
+                        listeners: Vec::new(),
+                    });
+                }
+                let mut effects = ctx.effects;
+                for key in ctx.services {
+                    st.services.insert(key.clone(), id.to_string());
+                    effects.push(Effect {
+                        label: format!("provide:{key}"),
+                        dispose: Box::new(|| {}), // 服务移除由 disable 统一处理
+                    });
+                }
+                for (name, tool) in ctx.tools {
+                    effects.push(Effect {
+                        label: format!("tool:{name}"),
+                        dispose: Box::new(|| {}),
+                    });
+                    st.tools.insert(name, tool);
+                }
+                for (key, schema) in ctx.pages {
+                    effects.push(Effect {
+                        label: format!("page:{key}"),
+                        dispose: Box::new(|| {}),
+                    });
+                    st.pages.insert(key, (id.to_string(), schema));
+                }
+                for (event, listener) in ctx.listeners {
+                    effects.push(Effect {
+                        label: format!("on:{event}"),
+                        dispose: Box::new(|| {}),
+                    });
+                    st.events
+                        .entry(event)
+                        .or_insert(EventDef {
+                            mode: "emit".to_string(),
+                            listeners: Vec::new(),
+                        })
+                        .listeners
+                        .push((id.to_string(), listener));
+                }
+                if let Some(fiber) = st.fibers.get_mut(id) {
+                    fiber.effects = effects;
+                    fiber.state = FiberState::Active;
+                    fiber.error = None;
+                }
+                drop(st);
+                self.audit("kernel", "plugin.activate", id, true);
+                // 新服务可能解锁等待者
+                let pending: Vec<String> = {
+                    let st = self.state.lock().unwrap();
+                    st.fiber_order
+                        .iter()
+                        .filter(|fid| {
+                            st.fibers
+                                .get(*fid)
+                                .map(|f| f.state == FiberState::Pending)
+                                .unwrap_or(false)
+                        })
+                        .cloned()
+                        .collect()
+                };
+                for pid in pending {
+                    self.try_activate(&pid);
+                }
+            }
+            Err(e) => {
+                let mut st = self.state.lock().unwrap();
+                if let Some(fiber) = st.fibers.get_mut(id) {
+                    fiber.state = FiberState::Failed;
+                    fiber.error = Some(e.clone());
+                }
+                drop(st);
+                self.audit("kernel", "plugin.activate", &format!("{id}: {e}"), false);
+            }
+        }
+    }
+
+    pub fn disable_plugin(self: &Arc<Self>, id: &str) -> bool {
+        let effects = {
+            let mut st = self.state.lock().unwrap();
+            let Some(fiber) = st.fibers.get_mut(id) else { return false };
+            if fiber.state == FiberState::Disposed {
+                return false;
+            }
+            fiber.state = FiberState::Unloading;
+            let effects = std::mem::take(&mut fiber.effects);
+            fiber.state = FiberState::Disposed;
+            // 撤销全部注册（effect 账本）
+            st.services.retain(|_, provider| provider != id);
+            st.tools.retain(|_, t| t.owner != id);
+            st.pages.retain(|_, (owner, _)| owner != id);
+            for ev in st.events.values_mut() {
+                ev.listeners.retain(|(owner, _)| owner != id);
+            }
+            effects
+        };
+        for ef in effects.into_iter().rev() {
+            (ef.dispose)();
+        }
+        self.audit("kernel", "plugin.disable", id, true);
+        // 依赖者回落 PENDING
+        let dependents: Vec<String> = {
+            let st = self.state.lock().unwrap();
+            st.fiber_order
+                .iter()
+                .filter(|fid| {
+                    st.fibers
+                        .get(*fid)
+                        .map(|f| f.state == FiberState::Active && !self.deps_ready(&st, &f.manifest.requires))
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect()
+        };
+        for dep in dependents {
+            self.disable_plugin(&dep);
+            let mut st = self.state.lock().unwrap();
+            if let Some(f) = st.fibers.get_mut(&dep) {
+                f.state = FiberState::Pending;
+            }
+            drop(st);
+            self.audit("kernel", "plugin.pending", &format!("{dep}（依赖消失）"), true);
+        }
+        true
+    }
+
+    pub fn enable_plugin(self: &Arc<Self>, id: &str) -> bool {
+        {
+            let mut st = self.state.lock().unwrap();
+            match st.fibers.get_mut(id) {
+                Some(f) => f.state = FiberState::Pending,
+                None => return false,
+            }
+        }
+        self.try_activate(id);
+        self.fiber_state(id) == FiberState::Active
+    }
+
+    /* ---- 事件分发：五模式 ---- */
+    pub async fn dispatch(&self, name: &str, payload: Json) -> Result<Json, String> {
+        let (mode, listeners) = {
+            let st = self.state.lock().unwrap();
+            match st.events.get(name) {
+                Some(ev) => (ev.mode.clone(), ev.listeners.clone()),
+                None => return Ok(payload),
+            }
+        };
+        match mode.as_str() {
+            "parallel" => {
+                let futs: Vec<_> = listeners
+                    .iter()
+                    .map(|(_, l)| l(payload.clone(), noop_next()))
+                    .collect();
+                for f in futs {
+                    let _ = f.await;
+                }
+                Ok(payload)
+            }
+            "serial" => {
+                let mut out = Vec::new();
+                for (_, l) in &listeners {
+                    out.push(l(payload.clone(), noop_next()).await?);
+                }
+                Ok(Json::Array(out))
+            }
+            "bail" => {
+                for (_, l) in &listeners {
+                    let r = l(payload.clone(), noop_next()).await?;
+                    if !r.is_null() {
+                        return Ok(r);
+                    }
+                }
+                Ok(Json::Null)
+            }
+            "waterfall" => {
+                fn chain(
+                    listeners: Vec<(String, EventListener)>,
+                    idx: usize,
+                ) -> Next {
+                    Arc::new(move |payload: Json| {
+                        let listeners = listeners.clone();
+                        Box::pin(async move {
+                            if idx >= listeners.len() {
+                                return Ok(payload);
+                            }
+                            let listener = listeners[idx].1.clone();
+                            listener(payload, chain(listeners, idx + 1)).await
+                        })
+                    })
+                }
+                chain(listeners, 0)(payload).await
+            }
+            _ => {
+                // emit
+                for (owner, l) in &listeners {
+                    if let Err(e) = l(payload.clone(), noop_next()).await {
+                        self.audit(owner, &format!("event:{name}"), &e, false);
+                    }
+                }
+                Ok(payload)
+            }
+        }
+    }
+
+    /* ---- 能力复检与工具执行：一切能力调用的唯一入口 ---- */
+    pub async fn call_tool(
+        &self,
+        name: &str,
+        params: Json,
+        actor: &Actor,
+    ) -> Result<Json, String> {
+        let tool = {
+            let st = self.state.lock().unwrap();
+            st.tools.get(name).cloned()
+        };
+        let Some(tool) = tool else {
+            return Err(format!("未知工具 {name}"));
+        };
+        if let Some(caps) = &actor.plugin_caps {
+            if !caps.contains(&tool.cap) {
+                self.audit(&actor.label, &format!("tool:{name}"), "拒绝：插件未获能力", false);
+                return Err(format!("插件未获能力 {}", tool.cap));
+            }
+        }
+        if !actor.user_caps.contains(&tool.cap) {
+            self.audit(&actor.label, &format!("tool:{name}"), "拒绝：用户无能力", false);
+            return Err(format!("当前用户无能力 {}", tool.cap));
+        }
+        let result = (tool.handler)(params.clone(), actor.clone()).await;
+        self.audit(
+            &actor.label,
+            &format!("tool:{name}"),
+            &params.to_string().chars().take(200).collect::<String>(),
+            result.is_ok(),
+        );
+        result
+    }
+
+    pub fn tool_names(&self) -> Vec<String> {
+        self.state.lock().unwrap().tools.keys().cloned().collect()
+    }
+    pub fn page(&self, key: &str) -> Option<Json> {
+        self.state
+            .lock()
+            .unwrap()
+            .pages
+            .get(key)
+            .map(|(_, s)| s.clone())
+    }
+    pub fn event_mode(&self, name: &str) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .events
+            .get(name)
+            .map(|e| e.mode.clone())
+    }
+
+    /// 组装树导出（等价 dsh --dump-config）
+    pub fn dump_composition(&self) -> Json {
+        let st = self.state.lock().unwrap();
+        json!({
+            "services": st.services.iter().map(|(k, p)| json!({"key": k, "provider": p})).collect::<Vec<_>>(),
+            "plugins": st.fiber_order.iter().filter_map(|id| st.fibers.get(id)).map(|f| json!({
+                "id": f.manifest.id, "version": f.manifest.version, "trust": f.trust,
+                "state": f.state, "provides": f.manifest.provides,
+                "requires": f.manifest.requires, "permissions": f.manifest.permissions,
+                "effects": f.effects.iter().map(|e| e.label.clone()).collect::<Vec<_>>(),
+                "error": f.error,
+            })).collect::<Vec<_>>(),
+            "tools": st.tools.iter().map(|(name, t)| json!({
+                "name": name, "risk": t.risk, "cap": t.cap, "owner": t.owner,
+            })).collect::<Vec<_>>(),
+            "pages": st.pages.keys().collect::<Vec<_>>(),
+            "events": st.events.iter().map(|(name, e)| json!({
+                "name": name, "mode": e.mode,
+                "listeners": e.listeners.iter().map(|(o, _)| o.clone()).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+        })
+    }
+}
+
+fn noop_next() -> Next {
+    Arc::new(|payload| Box::pin(async move { Ok(payload) }))
+}
+
+fn chrono_now() -> String {
+    // 无 chrono 依赖：Unix 秒即可（审计排序用）
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    secs.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest(id: &str, provides: &[&str], requires: &[&str]) -> Manifest {
+        Manifest {
+            id: id.to_string(),
+            version: "1.0.0".to_string(),
+            provides: provides.iter().map(|s| s.to_string()).collect(),
+            requires: requires.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_until_dependency_ready_then_rollback() {
+        let kernel = Kernel::new();
+        let state = kernel.register_plugin(
+            manifest("consumer", &[], &["ctx.x"]),
+            "native",
+            Arc::new(|ctx: &mut PluginCtx| {
+                ctx.register_tool("x.use", "read", "content:read", "", Arc::new(|_, _| {
+                    Box::pin(async { Ok(json!(1)) })
+                }));
+                ctx.register_page(json!({"id": "p", "title": "P"}));
+                Ok(())
+            }),
+        );
+        assert_eq!(state, FiberState::Pending);
+        assert!(!kernel.tool_names().contains(&"x.use".to_string()));
+
+        kernel.register_plugin(
+            manifest("provider", &["ctx.x"], &[]),
+            "native",
+            Arc::new(|ctx: &mut PluginCtx| {
+                ctx.provide("ctx.x");
+                Ok(())
+            }),
+        );
+        assert_eq!(kernel.fiber_state("consumer"), FiberState::Active);
+        assert!(kernel.tool_names().contains(&"x.use".to_string()));
+
+        kernel.disable_plugin("provider");
+        assert_eq!(kernel.fiber_state("consumer"), FiberState::Pending);
+        assert!(!kernel.tool_names().contains(&"x.use".to_string()));
+        assert!(kernel.page("consumer/p").is_none());
+
+        kernel.enable_plugin("provider");
+        assert_eq!(kernel.fiber_state("consumer"), FiberState::Active);
+    }
+
+    #[tokio::test]
+    async fn waterfall_and_capability() {
+        let kernel = Kernel::new();
+        kernel.register_plugin(
+            manifest("core", &[], &[]),
+            "native",
+            Arc::new(|ctx: &mut PluginCtx| {
+                ctx.define_event("e.water", "waterfall");
+                ctx.on("e.water", Arc::new(|p, next| {
+                    Box::pin(async move {
+                        let mut p = p;
+                        p["a"] = json!(1);
+                        next(p).await
+                    })
+                }));
+                ctx.on("e.water", Arc::new(|p, next| {
+                    Box::pin(async move {
+                        let mut p = p;
+                        p["b"] = json!(2);
+                        next(p).await
+                    })
+                }));
+                ctx.register_tool("content.publish", "publish", "content:publish", "",
+                    Arc::new(|_, _| Box::pin(async { Ok(json!({"ok": true})) })));
+                Ok(())
+            }),
+        );
+        let out = kernel.dispatch("e.water", json!({})).await.unwrap();
+        assert_eq!(out, json!({"a": 1, "b": 2}));
+        assert!(kernel
+            .call_tool("content.publish", json!({}), &Actor::user("editor"))
+            .await
+            .is_err());
+        assert!(kernel
+            .call_tool("content.publish", json!({}), &Actor::user("admin"))
+            .await
+            .is_ok());
+    }
+}

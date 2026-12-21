@@ -1,0 +1,546 @@
+//! CMS 组装：信任微内核 + 第一方 bundle + Lumen 沙箱插件 + MCP。
+//! 一切功能都是插件；内核只管装配与信任（架构 §14）。
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use cms_kernel::sandbox::{Gateway, SandboxPlugin};
+use cms_kernel::schema_ui;
+use cms_kernel::{Actor, Kernel, Manifest, PluginCtx};
+use serde_json::{json, Value as Json};
+
+pub struct Cms {
+pub kernel: Arc<Kernel>,
+pub db: Arc<Mutex<Json>>,
+data_file: PathBuf,
+}
+
+static CMS: OnceLock<Arc<Cms>> = OnceLock::new();
+
+pub fn cms() -> Arc<Cms> {
+CMS.get_or_init(|| Arc::new(Cms::init())).clone()
+}
+
+fn workspace_root() -> PathBuf {
+// app/ 的上一级即 workspace 根（plugins/、target/ 在此）
+PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+.parent()
+.unwrap()
+.to_path_buf()
+}
+
+fn plugin_host_bin() -> String {
+if let Ok(p) = std::env::var("CMS_PLUGIN_HOST") {
+return p;
+}
+if let Ok(exe) = std::env::current_exe() {
+if let Some(dir) = exe.parent() {
+let sibling = dir.join("cms-plugin-host");
+if sibling.exists() {
+return sibling.to_string_lossy().to_string();
+}
+}
+}
+workspace_root()
+.join("target/debug/cms-plugin-host")
+.to_string_lossy()
+.to_string()
+}
+
+fn seed_db() -> Json {
+json!({
+"entries": [
+{"id": 1, "type": "article", "title": "人体工学椅选购指南", "status": "published", "seoScore": 86, "body": "…", "rev": 3},
+{"id": 2, "type": "article", "title": "外贸独立站 SEO 入门", "status": "published", "seoScore": 64, "body": "…", "rev": 2},
+{"id": 3, "type": "article", "title": "WhatsApp 获客实操", "status": "draft", "seoScore": null, "body": "…", "rev": 1},
+{"id": 4, "type": "product", "title": "ATLAS X1 人体工学椅", "status": "published", "sku": "CHAIR-X1", "stock": 320, "rev": 5},
+{"id": 5, "type": "product", "title": "升降桌 Pro", "status": "published", "sku": "DESK-PRO", "stock": 18, "rev": 2}
+],
+"kv": {}, "settings": {}, "generatedPages": [], "nextId": 100
+})
+}
+
+impl Cms {
+fn init() -> Self {
+let data_file = std::env::var("CMS_DATA")
+.map(PathBuf::from)
+.unwrap_or_else(|_| workspace_root().join("app/storage/cms.json"));
+let db_value = std::fs::read_to_string(&data_file)
+.ok()
+.and_then(|s| serde_json::from_str(&s).ok())
+.unwrap_or_else(seed_db);
+let db = Arc::new(Mutex::new(db_value));
+let kernel = Kernel::new();
+let cms = Self {
+kernel: kernel.clone(),
+db: db.clone(),
+data_file,
+};
+cms.register_bundles();
+cms.load_sandbox_plugins();
+cms
+}
+
+pub fn save(&self) {
+if let Some(dir) = self.data_file.parent() {
+let _ = std::fs::create_dir_all(dir);
+}
+let tmp = self.data_file.with_extension("json.tmp");
+if std::fs::write(&tmp, self.db.lock().unwrap().to_string()).is_ok() {
+let _ = std::fs::rename(&tmp, &self.data_file);
+}
+}
+
+fn register_bundles(&self) {
+let kernel = self.kernel.clone();
+let db = self.db.clone();
+let save_db = db.clone();
+let data_file = self.data_file.clone();
+let save = Arc::new(move || {
+if let Some(dir) = data_file.parent() {
+let _ = std::fs::create_dir_all(dir);
+}
+let tmp = data_file.with_extension("json.tmp");
+if std::fs::write(&tmp, save_db.lock().unwrap().to_string()).is_ok() {
+let _ = std::fs::rename(&tmp, &data_file);
+}
+});
+
+// ---- 第一方 bundle：内容引擎 ----
+let (db1, save1, kernel1) = (db.clone(), save.clone(), kernel.clone());
+kernel.register_plugin(
+manifest("core.content", &["ctx.content"], &[], &["content:read", "content:write", "content:publish"]),
+"native",
+Arc::new(move |ctx: &mut PluginCtx| {
+ctx.define_event("entry.beforeSave", "waterfall");
+ctx.define_event("entry.beforePublish", "waterfall");
+ctx.define_event("entry.afterPublish", "emit");
+ctx.define_event("entry.afterSave", "parallel");
+ctx.provide("ctx.content");
+
+let db = db1.clone();
+ctx.register_tool("content.list", "read", "content:read", "列出条目",
+Arc::new(move |params, _actor| {
+let db = db.clone();
+Box::pin(async move {
+let ty = params["type"].as_str().map(|s| s.to_string());
+let items: Vec<Json> = db.lock().unwrap()["entries"]
+.as_array().cloned().unwrap_or_default()
+.into_iter()
+.filter(|e| ty.is_none() || e["type"].as_str() == ty.as_deref())
+.collect();
+Ok(json!({"items": items}))
+})
+}));
+let db = db1.clone();
+ctx.register_tool("content.get", "read", "content:read", "读取条目",
+Arc::new(move |params, _actor| {
+let db = db.clone();
+Box::pin(async move {
+let id = params["id"].as_i64();
+Ok(db.lock().unwrap()["entries"].as_array().cloned().unwrap_or_default()
+.into_iter().find(|e| e["id"].as_i64() == id)
+.unwrap_or(Json::Null))
+})
+}));
+let (db, save, kernel) = (db1.clone(), save1.clone(), kernel1.clone());
+ctx.register_tool("content.create", "write", "content:write", "创建条目（草稿）",
+Arc::new(move |params, _actor| {
+let (db, save, kernel) = (db.clone(), save.clone(), kernel.clone());
+Box::pin(async move {
+let id = {
+let mut guard = db.lock().unwrap();
+let id = guard["nextId"].as_i64().unwrap_or(100);
+guard["nextId"] = json!(id + 1);
+id
+};
+let entry = json!({
+"id": id,
+"type": params["type"].as_str().unwrap_or("article"),
+"title": params["title"].as_str().unwrap_or("未命名"),
+"status": "draft", "seoScore": null,
+"body": params["body"].as_str().unwrap_or(""), "rev": 1,
+});
+let entry = kernel.dispatch("entry.beforeSave", entry).await?;
+db.lock().unwrap()["entries"].as_array_mut().unwrap().push(entry.clone());
+save();
+let _ = kernel.dispatch("entry.afterSave", entry.clone()).await;
+Ok(entry)
+})
+}));
+let (db, save) = (db1.clone(), save1.clone());
+ctx.register_tool("content.update", "write", "content:write", "更新条目",
+Arc::new(move |params, _actor| {
+let (db, save) = (db.clone(), save.clone());
+Box::pin(async move {
+let id = params["id"].as_i64();
+let mut guard = db.lock().unwrap();
+let entry = guard["entries"].as_array_mut().unwrap()
+.iter_mut().find(|e| e["id"].as_i64() == id)
+.ok_or_else(|| format!("条目不存在 {id:?}"))?;
+if let Some(patch) = params["patch"].as_object() {
+for (k, v) in patch {
+entry[k] = v.clone();
+}
+}
+entry["rev"] = json!(entry["rev"].as_i64().unwrap_or(1) + 1);
+let out = entry.clone();
+drop(guard);
+save();
+Ok(out)
+})
+}));
+let (db, save, kernel) = (db1.clone(), save1.clone(), kernel1.clone());
+ctx.register_tool("content.publish", "publish", "content:publish", "发布条目",
+Arc::new(move |params, actor| {
+let (db, save, kernel) = (db.clone(), save.clone(), kernel.clone());
+Box::pin(async move {
+let id = params["id"].as_i64();
+let entry = db.lock().unwrap()["entries"].as_array().cloned().unwrap_or_default()
+.into_iter().find(|e| e["id"].as_i64() == id)
+.ok_or_else(|| format!("条目不存在 {id:?}"))?;
+let mut payload = entry.clone();
+payload["_role"] = json!(actor.role);
+let checked = kernel.dispatch("entry.beforePublish", payload).await?;
+let out = {
+let mut guard = db.lock().unwrap();
+let stored = guard["entries"].as_array_mut().unwrap()
+.iter_mut().find(|e| e["id"].as_i64() == id).unwrap();
+*stored = checked;
+stored.as_object_mut().unwrap().remove("_role");
+stored["status"] = json!("published");
+stored["rev"] = json!(stored["rev"].as_i64().unwrap_or(1) + 1);
+stored.clone()
+};
+save();
+let _ = kernel.dispatch("entry.afterPublish", out.clone()).await;
+Ok(out)
+})
+}));
+let db = db1.clone();
+ctx.register_tool("product.list", "read", "content:read", "产品列表",
+Arc::new(move |_params, _actor| {
+let db = db.clone();
+Box::pin(async move {
+let items: Vec<Json> = db.lock().unwrap()["entries"].as_array().cloned().unwrap_or_default()
+.into_iter().filter(|e| e["type"] == "product")
+.map(|e| json!({
+"name": e["title"], "sku": e["sku"], "stock": e["stock"],
+"status": if e["status"] == "published" { "已上架"} else { "草稿"},
+})).collect();
+Ok(json!({"items": items}))
+})
+}));
+let db = db1.clone();
+ctx.register_tool("product.summary", "read", "content:read", "产品汇总",
+Arc::new(move |_params, _actor| {
+let db = db.clone();
+Box::pin(async move {
+let ps: Vec<Json> = db.lock().unwrap()["entries"].as_array().cloned().unwrap_or_default()
+.into_iter().filter(|e| e["type"] == "product").collect();
+Ok(json!({
+"total": ps.len(),
+"lowStock": ps.iter().filter(|p| p["stock"].as_i64().unwrap_or(0) < 20).count(),
+"published": ps.iter().filter(|p| p["status"] == "published").count(),
+}))
+})
+}));
+let (db, save) = (db1.clone(), save1.clone());
+ctx.register_tool("settings.save", "write", "settings:write", "保存设置",
+Arc::new(move |params, _actor| {
+let (db, save) = (db.clone(), save.clone());
+Box::pin(async move {
+if let Some(obj) = params.as_object() {
+let mut guard = db.lock().unwrap();
+for (k, v) in obj {
+guard["settings"][k] = v.clone();
+}
+}
+save();
+Ok(json!({"ok": true}))
+})
+}));
+Ok(())
+}),
+);
+
+// ---- 第一方 bundle：AI（provider seam；MVP-1 模拟实现，接口对齐 Laravel AI SDK）----
+let (db2, save2, kernel2) = (db.clone(), save.clone(), kernel.clone());
+kernel.register_plugin(
+manifest("core.ai", &["ctx.ai"], &["ctx.content", "ctx.tools"], &["ai:generate"]),
+"native",
+Arc::new(move |ctx: &mut PluginCtx| {
+ctx.provide("ctx.ai");
+ctx.register_tool("ai.generate", "write", "ai:generate", "AI 文本生成（模拟 provider）",
+Arc::new(|params, _actor| {
+Box::pin(async move {
+let prompt = params["prompt"].as_str()
+.or_else(|| params["task"].as_str()).unwrap_or("");
+Ok(json!({"text": format!("已处理：{}", prompt.chars().take(80).collect::<String>())}))
+})
+}));
+let (db, save, kernel) = (db2.clone(), save2.clone(), kernel2.clone());
+ctx.register_tool("ai.generate_page", "write", "ai:generate", "聊天生成 Schema 页面",
+Arc::new(move |params, _actor| {
+let (db, save, kernel) = (db.clone(), save.clone(), kernel.clone());
+Box::pin(async move {
+let schema = schema_ui::generate_schema(params["prompt"].as_str().unwrap_or(""));
+let tools = tool_infos(&kernel);
+let nodes = schema_ui::validate(&schema, &tools)
+.map_err(|issues| format!("生成页面未通过校验: {issues:?}"))?;
+db.lock().unwrap()["generatedPages"].as_array_mut().unwrap()
+.push(json!({"schema": schema.clone()}));
+save();
+Ok(json!({"schema": schema, "validation": {"ok": true, "nodes": nodes}}))
+})
+}));
+Ok(())
+}),
+);
+
+// ---- 工具注册表 seam（注册顺序故意错开，验证 pending→active）----
+kernel.register_plugin(
+manifest("core.tools", &["ctx.tools"], &[], &[]),
+"native",
+Arc::new(|ctx: &mut PluginCtx| {
+ctx.provide("ctx.tools");
+Ok(())
+}),
+);
+}
+
+fn gateway(&self) -> Gateway {
+let kernel = self.kernel.clone();
+let db = self.db.clone();
+let data_file = self.data_file.clone();
+Arc::new(move |manifest: Manifest, method: String, params: Json, role: String| {
+let (kernel, db, data_file) = (kernel.clone(), db.clone(), data_file.clone());
+Box::pin(async move {
+let actor = Actor {
+label: format!("plugin:{}", manifest.id),
+role: role.clone(),
+user_caps: cms_kernel::role_caps(&role).iter().map(|s| s.to_string()).collect(),
+plugin_caps: Some(manifest.permissions.clone()),
+};
+match method.as_str() {
+"kv.get" => Ok(db.lock().unwrap()["kv"][&manifest.id][params["key"].as_str().unwrap_or("")].clone()),
+"kv.set" => {
+{
+let mut guard = db.lock().unwrap();
+if guard["kv"][&manifest.id].is_null() {
+guard["kv"][&manifest.id] = json!({});
+}
+guard["kv"][&manifest.id][params["key"].as_str().unwrap_or("")] =
+params["value"].clone();
+}
+if let Some(dir) = data_file.parent() {
+let _ = std::fs::create_dir_all(dir);
+}
+let _ = std::fs::write(&data_file, db.lock().unwrap().to_string());
+Ok(json!({"ok": true}))
+}
+"log" => {
+kernel.audit(&format!("plugin:{}", manifest.id), "log",
+params["msg"].as_str().unwrap_or(""), true);
+Ok(json!({"ok": true}))
+}
+"tools.call" => {
+kernel.call_tool(
+params["name"].as_str().unwrap_or(""),
+params["params"].clone(),
+&actor,
+).await
+}
+_ => kernel.call_tool(&method, params, &actor).await,
+}
+})
+})
+}
+
+fn load_sandbox_plugins(&self) {
+let plugins_dir = workspace_root().join("plugins");
+let Ok(entries) = std::fs::read_dir(&plugins_dir) else { return};
+let mut dirs: Vec<PathBuf> = entries
+.filter_map(|e| e.ok().map(|e| e.path()))
+.filter(|p| p.join("plugin.json").exists())
+.collect();
+dirs.sort();
+for dir in dirs {
+let Ok(manifest_src) = std::fs::read_to_string(dir.join("plugin.json")) else { continue};
+let Ok(manifest) = serde_json::from_str::<Manifest>(&manifest_src) else { continue};
+let entry = manifest.entry.clone().unwrap_or_else(|| "index.js".to_string());
+let Ok(code) = std::fs::read_to_string(dir.join(entry)) else { continue};
+let sandbox = SandboxPlugin::new(
+manifest.clone(),
+code,
+plugin_host_bin(),
+self.gateway(),
+);
+let kernel = self.kernel.clone();
+self.kernel.register_plugin(
+manifest.clone(),
+"sandbox",
+Arc::new(move |ctx: &mut PluginCtx| {
+for t in &manifest.contributes.tools {
+let sandbox = sandbox.clone();
+let name = t.name.clone();
+ctx.register_tool(&t.name, &t.risk, &t.cap, &t.description,
+Arc::new(move |params, actor| {
+let (sandbox, name) = (sandbox.clone(), name.clone());
+Box::pin(async move {
+sandbox.invoke("tool", &name, params, &actor.role).await
+})
+}));
+}
+for h in &manifest.contributes.hooks {
+let sandbox = sandbox.clone();
+let (event, name) = (h.event.clone(), h.name.clone());
+let mode = kernel.event_mode(&event).unwrap_or_else(|| "emit".to_string());
+ctx.on(&event, Arc::new(move |payload, next| {
+let (sandbox, name, mode) = (sandbox.clone(), name.clone(), mode.clone());
+Box::pin(async move {
+let role = payload["_role"].as_str().unwrap_or("editor").to_string();
+let out = sandbox.invoke("hook", &name, payload.clone(), &role).await?;
+if mode == "waterfall" {
+next(if out.is_null() { payload} else { out}).await
+} else {
+Ok(out)
+}
+})
+}));
+}
+for page in &manifest.contributes.pages {
+let mut tools = tool_infos(&kernel);
+for t in &manifest.contributes.tools {
+tools.insert(t.name.clone(), schema_ui::ToolInfo { risk: t.risk.clone() });
+}
+match schema_ui::validate(page, &tools) {
+Ok(_) => ctx.register_page(page.clone()),
+Err(issues) => kernel.audit(
+"kernel", "page.reject",
+&format!("{}/{} {issues:?}", manifest.id, page["id"].as_str().unwrap_or("")),
+false,
+),
+}
+}
+let sandbox = sandbox.clone();
+ctx.effect("sandbox-process", move || sandbox.kill_blocking());
+Ok(())
+}),
+);
+}
+}
+
+/* ---- MCP Server（JSON-RPC）---- */
+pub async fn handle_mcp(&self, body: &Json, token: &str) -> Json {
+let caps: Option<Vec<String>> = match token {
+"demo-read" => Some(cms_kernel::role_caps("viewer").iter().map(|s| s.to_string()).collect()),
+"demo-write" => Some(cms_kernel::role_caps("editor").iter().map(|s| s.to_string()).collect()),
+"demo-admin" => Some(cms_kernel::role_caps("admin").iter().map(|s| s.to_string()).collect()),
+_ => None,
+};
+let id = body["id"].clone();
+let reply = |result: Json| json!({"jsonrpc": "2.0", "id": id, "result": result});
+let fail = |code: i64, message: &str| {
+json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+};
+let Some(caps) = caps else {
+return fail(-32001, "未授权：需要有效的 MCP token（demo-read / demo-write / demo-admin）");
+};
+let actor = Actor {
+label: "mcp-client".to_string(),
+role: "editor".to_string(),
+user_caps: caps.clone(),
+plugin_caps: None,
+};
+match body["method"].as_str().unwrap_or("") {
+"server/discover" => reply(json!({
+"protocolVersions": ["2026-07-28", "2025-11-25"],
+"serverInfo": {"name": "lumen-cms", "version": "0.1.0"},
+"capabilities": {"tools": {}, "resources": {}, "prompts": {}}
+})),
+"tools/list" => {
+let comp = self.kernel.dump_composition();
+let tools: Vec<Json> = comp["tools"].as_array().cloned().unwrap_or_default()
+.into_iter()
+.filter(|t| caps.contains(&t["cap"].as_str().unwrap_or("").to_string()))
+.map(|t| json!({
+"name": t["name"],
+"description": "",
+"inputSchema": {"type": "object", "properties": {}},
+"_meta": {"risk": t["risk"], "owner": t["owner"]}
+}))
+.collect();
+reply(json!({"tools": tools}))
+}
+"tools/call" => {
+let name = body["params"]["name"].as_str().unwrap_or("");
+match self.kernel.call_tool(name, body["params"]["arguments"].clone(), &actor).await {
+Ok(value) => reply(json!({
+"content": [{"type": "text", "text": value.to_string()}],
+"structuredContent": value
+})),
+Err(e) => fail(-32003, &e),
+}
+}
+"resources/list" => reply(json!({"resources": [
+{"uri": "cms://content-types", "name": "内容类型"},
+{"uri": "cms://composition", "name": "插件组装树"}
+]})),
+"resources/read" => {
+let uri = body["params"]["uri"].as_str().unwrap_or("");
+let data = match uri {
+"cms://composition" => Some(self.kernel.dump_composition()),
+"cms://content-types" => Some(json!(["article", "product"])),
+_ => None,
+};
+match data {
+Some(d) => reply(json!({"contents": [{
+"uri": uri, "mimeType": "application/json", "text": d.to_string()
+}]})),
+None => fail(-32002, "资源不存在"),
+}
+}
+"prompts/list" => reply(json!({"prompts": [
+{"name": "draft-article", "description": "起草文章"},
+{"name": "seo-review", "description": "SEO 审查"}
+]})),
+"prompts/get" => reply(json!({"messages": [{
+"role": "user",
+"content": {"type": "text",
+"text": format!("请使用 CMS 工具完成：{}", body["params"]["name"].as_str().unwrap_or(""))}
+}]})),
+other => fail(-32601, &format!("未知方法 {other}")),
+}
+}
+}
+
+fn manifest(id: &str, provides: &[&str], requires: &[&str], permissions: &[&str]) -> Manifest {
+Manifest {
+id: id.to_string(),
+version: "0.1.0".to_string(),
+provides: provides.iter().map(|s| s.to_string()).collect(),
+requires: requires.iter().map(|s| s.to_string()).collect(),
+permissions: permissions.iter().map(|s| s.to_string()).collect(),
+..Default::default()
+}
+}
+
+fn tool_infos(kernel: &Kernel) -> HashMap<String, schema_ui::ToolInfo> {
+let comp = kernel.dump_composition();
+comp["tools"]
+.as_array()
+.cloned()
+.unwrap_or_default()
+.into_iter()
+.map(|t| {
+(
+t["name"].as_str().unwrap_or("").to_string(),
+schema_ui::ToolInfo {
+risk: t["risk"].as_str().unwrap_or("read").to_string(),
+},
+)
+})
+.collect()
+}

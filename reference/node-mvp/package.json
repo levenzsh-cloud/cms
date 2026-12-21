@@ -1,0 +1,1 @@
+{"description":"AI 原生无头 CMS MVP-0：一切皆插件 + 信任微内核（协议参考实现，零依赖）","engines":{"node":">=18"},"name":"lumen-cms-mvp","private":true,"scripts":{"dump":"node src/cli.js dump-config","mcp":"node src/cli.js mcp","start":"node src/cli.js serve","test":"node test/test.js"},"version":"0.1.0"}
