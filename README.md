@@ -80,3 +80,22 @@ NDJSON 导入导出、模板一键安装、命令面板、深色模式。
 
 后置：MFA/Passkey/OIDC、Yjs 实时协作、Redis/S3。本地演示可用 `x-role: admin`
 头调用工具 API，生产部署应移除该回退。
+
+## AI 生成插件
+
+后台「AI 服务商」页的「AI 生成插件」：聊天描述需求 → 生成 manifest + 代码 →
+静态检查（能力白名单/禁用 API/页面 Schema）→ Lumen 沙箱试运行 →
+逐项权限审批 → 热安装（工具/页面/MCP 即时生效）。可迭代修改、禁用、删除、
+导出为目录插件包；已安装的生成插件存在数据库，重启自动恢复。
+配置 LLM 服务商后由模型生成（校验失败自动修复一轮，再回退模拟模板）。
+
+## 后台 UI（vercel-labs/ui）
+
+后台基于 `@ui-sdk/react` + `@ui-sdk/core`（beta）重构：Button/Input/Textarea/
+Select/Checkbox/Switch/Tabs/Toast/Command/Dialog 全部换成 ui-sdk 组件，
+键盘导航、焦点管理、ARIA、弹窗行为由 ui-sdk 提供；外观走 Tailwind +
+`@ui-sdk/core/web.css` 的 `--ui-*` tokens（indigo 主题、深色跟随 .dark）。
+适配层 `app/resources/js/components/ui.tsx`，命令面板为 Dialog+Command，
+通知为 Toast，并接入 createAgent + WebMCP（registerTools），
+浏览器 agent 可按名称找到并操作控件（危险步骤需真人确认）。
+测试：`cd app && npx vitest run resources/js/components/ui.test.tsx`。

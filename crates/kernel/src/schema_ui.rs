@@ -13,6 +13,7 @@ const FORBIDDEN_KEYS: &[&str] = &[
     "script", "eval",
 ];
 
+#[derive(Clone)]
 pub struct ToolInfo {
     pub risk: String,
 }

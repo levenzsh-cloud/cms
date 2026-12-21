@@ -79,6 +79,7 @@ storage,
 cms.save();
 cms.register_bundles();
 cms.load_sandbox_plugins();
+cms.restore_generated_plugins();
 cms
 }
 
@@ -442,17 +443,38 @@ _ => kernel.call_tool(&method, params, &actor).await,
 
 fn load_sandbox_plugins(&self) {
 let plugins_dir = workspace_root().join("plugins");
-let Ok(entries) = std::fs::read_dir(&plugins_dir) else { return};
+let Ok(entries) = std::fs::read_dir(&plugins_dir) else { return };
 let mut dirs: Vec<PathBuf> = entries
 .filter_map(|e| e.ok().map(|e| e.path()))
 .filter(|p| p.join("plugin.json").exists())
 .collect();
 dirs.sort();
 for dir in dirs {
-let Ok(manifest_src) = std::fs::read_to_string(dir.join("plugin.json")) else { continue};
-let Ok(manifest) = serde_json::from_str::<Manifest>(&manifest_src) else { continue};
+let Ok(manifest_src) = std::fs::read_to_string(dir.join("plugin.json")) else { continue };
+let Ok(manifest) = serde_json::from_str::<Manifest>(&manifest_src) else { continue };
 let entry = manifest.entry.clone().unwrap_or_else(|| "index.js".to_string());
-let Ok(code) = std::fs::read_to_string(dir.join(entry)) else { continue};
+let Ok(code) = std::fs::read_to_string(dir.join(entry)) else { continue };
+self.register_sandbox_plugin(manifest, code, "sandbox");
+}
+}
+
+/// 启动时恢复已安装的 AI 生成插件（存在数据库里）
+fn restore_generated_plugins(&self) {
+let installed: Vec<Json> = {
+let db = self.db.lock().unwrap();
+db["generatedPlugins"].as_array().cloned().unwrap_or_default()
+.into_iter().filter(|p| p["status"] == "installed").collect()
+};
+for p in installed {
+if let Ok(manifest) = serde_json::from_value::<Manifest>(p["manifest"].clone()) {
+let code = p["code"].as_str().unwrap_or("").to_string();
+self.register_sandbox_plugin(manifest, code, "ai-generated");
+}
+}
+}
+
+/// 注册一个沙箱插件（目录插件 / AI 生成插件共用同一条路）
+pub fn register_sandbox_plugin(&self, manifest: Manifest, code: String, trust: &str) {
 let sandbox = SandboxPlugin::new(
 manifest.clone(),
 code,
@@ -462,7 +484,7 @@ self.gateway(),
 let kernel = self.kernel.clone();
 self.kernel.register_plugin(
 manifest.clone(),
-"sandbox",
+trust,
 Arc::new(move |ctx: &mut PluginCtx| {
 for t in &manifest.contributes.tools {
 let sandbox = sandbox.clone();
@@ -485,7 +507,7 @@ Box::pin(async move {
 let role = payload["_role"].as_str().unwrap_or("editor").to_string();
 let out = sandbox.invoke("hook", &name, payload.clone(), &role).await?;
 if mode == "waterfall" {
-next(if out.is_null() { payload} else { out}).await
+next(if out.is_null() { payload } else { out }).await
 } else {
 Ok(out)
 }
@@ -512,6 +534,30 @@ Ok(())
 }),
 );
 }
+
+/// 沙箱试运行：起进程、调第一个 read 工具，验证不崩/不超时
+pub async fn trial_plugin(&self, manifest: &Manifest, code: &str) -> Json {
+let sandbox = SandboxPlugin::new(
+manifest.clone(),
+code.to_string(),
+plugin_host_bin(),
+self.gateway(),
+);
+let tool = manifest.contributes.tools.iter()
+.find(|t| t.risk == "read")
+.or_else(|| manifest.contributes.tools.first());
+let result = match tool {
+Some(t) => {
+match sandbox.invoke("tool", &t.name, json!({}), "admin").await {
+Ok(v) => json!({"ok": true, "tool": t.name,
+"sample": v.to_string().chars().take(300).collect::<String>()}),
+Err(e) => json!({"ok": false, "tool": t.name, "error": e}),
+}
+}
+None => json!({"ok": false, "error": "没有可试运行的工具"}),
+};
+sandbox.kill().await;
+result
 }
 
 /* ---- MCP Server（JSON-RPC）---- */
@@ -630,7 +676,7 @@ permissions: permissions.iter().map(|s| s.to_string()).collect(),
 }
 }
 
-fn tool_infos(kernel: &Kernel) -> HashMap<String, schema_ui::ToolInfo> {
+pub fn tool_infos(kernel: &Kernel) -> HashMap<String, schema_ui::ToolInfo> {
 let comp = kernel.dump_composition();
 comp["tools"]
 .as_array()

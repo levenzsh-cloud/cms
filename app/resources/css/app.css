@@ -1,4 +1,6 @@
+@import "@ui-sdk/core/layer.css";
 @import 'tailwindcss';
+@import "@ui-sdk/core/web.css" layer(components);
 
 @source '../js';
 
@@ -14,3 +16,15 @@
 }
 
 @custom-variant dark (&:where(.dark, .dark *));
+
+/* ui-sdk tokens：与后台 indigo 主题对齐，深色跟随 .dark 类 */
+:root {
+    color-scheme: light;
+    --ui-radius: 0.5rem;
+    --ui-primary: #4f46e5;
+    --ui-primary-foreground: #ffffff;
+    --ui-ring: #6366f1;
+}
+.dark {
+    color-scheme: dark;
+}

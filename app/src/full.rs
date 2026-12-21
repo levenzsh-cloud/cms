@@ -2586,6 +2586,9 @@ fn media_api(
 
 
 async fn ai_api(cms: &Cms, method: &str, parts: &[String], body: &Json, auth: &Auth) -> Resp {
+    if parts.first().map(|s| s.as_str()) == Some("plugins") {
+        return ai_plugin_api(cms, method, &parts[1..], body, auth).await;
+    }
     match (method, parts) {
         ("GET", [p]) if p == "presets" => ok(json!({"items": crate::ai::provider_presets()})),
         ("GET", [p]) if p == "providers" => {
@@ -2722,6 +2725,313 @@ async fn ai_api(cms: &Cms, method: &str, parts: &[String], body: &Json, auth: &A
                       "totalPromptTokens": total_prompt,
                       "totalCompletionTokens": total_completion,
                       "calls": usage.len()}))
+        }
+        _ => fail(404, "not_found", "路由不存在"),
+    }
+}
+
+/* ---- AI 插件生成 ---- */
+
+fn plugin_summary(p: &Json) -> Json {
+    json!({
+        "id": p["id"], "name": p["manifest"]["name"],
+        "description": p["manifest"]["description"],
+        "version": p["manifest"]["version"],
+        "status": p["status"], "source": p["source"],
+        "permissions": p["manifest"]["permissions"],
+        "permissionDetails": p["manifest"]["permissions"].as_array().cloned()
+            .unwrap_or_default().iter()
+            .map(|c| json!({"cap": c, "description": crate::genplugin::cap_description(c.as_str().unwrap_or(""))}))
+            .collect::<Vec<_>>(),
+        "tools": p["manifest"]["contributes"]["tools"],
+        "hooks": p["manifest"]["contributes"]["hooks"],
+        "pages": p["manifest"]["contributes"]["pages"].as_array().cloned()
+            .unwrap_or_default().iter()
+            .map(|pg| json!({"id": pg["id"], "title": pg["title"]}))
+            .collect::<Vec<_>>(),
+        "issues": p["issues"], "trial": p["trial"],
+        "prompt": p["prompt"], "createdAt": p["createdAt"], "updatedAt": p["updatedAt"],
+    })
+}
+
+async fn generate_package(
+    cms: &Cms,
+    history: &[Json],
+    provider_id: Option<&str>,
+) -> (Json, String, String) {
+    // 返回 (manifest, code, source)
+    let provider = {
+        let db = cms.db.lock().unwrap();
+        crate::ai::active_provider(&db, provider_id)
+    };
+    let prompt = history.last()
+        .and_then(|m| m["content"].as_str()).unwrap_or("").to_string();
+    if let Some(provider) = provider {
+        let tool_names: Vec<String> = crate::cms::tool_infos(&cms.kernel)
+            .keys().cloned().collect();
+        let mut messages = vec![json!({"role": "system",
+            "content": crate::genplugin::llm_system_prompt(&tool_names)})];
+        messages.extend(history.iter().cloned());
+        for attempt in 0..2 {
+            match crate::ai::chat(&provider, &json!(messages)).await {
+                Ok(result) => {
+                    {
+                        let mut db = cms.db.lock().unwrap();
+                        crate::ai::record_usage(&mut db, &result, "ai.plugin.generate");
+                    }
+                    let cleaned = result.text.trim()
+                        .trim_start_matches("```json").trim_start_matches("```")
+                        .trim_end_matches("```").trim().to_string();
+                    if let Ok(pkg) = serde_json::from_str::<Json>(&cleaned) {
+                        let manifest = pkg["manifest"].clone();
+                        let code = pkg["code"].as_str().unwrap_or("").to_string();
+                        let issues = crate::genplugin::validate_package(
+                            &manifest, &code, &crate::cms::tool_infos(&cms.kernel));
+                        if issues.is_empty() {
+                            return (manifest, code, "llm".to_string());
+                        }
+                        if attempt == 0 {
+                            messages.push(json!({"role": "assistant", "content": result.text}));
+                            messages.push(json!({"role": "user", "content":
+                                format!("校验未通过，请修复后重新只输出 JSON：{}", issues.join("；"))}));
+                            continue;
+                        }
+                        eprintln!("[cms] LLM 插件生成校验失败，回退模拟: {issues:?}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[cms] LLM 插件生成失败，回退模拟: {e}");
+                    break;
+                }
+            }
+        }
+    }
+    let (manifest, code) = crate::genplugin::mock_generate(&prompt);
+    (manifest, code, "mock".to_string())
+}
+
+async fn ai_plugin_api(
+    cms: &Cms, method: &str, parts: &[String], body: &Json, auth: &Auth,
+) -> Resp {
+    match (method, parts) {
+        ("GET", []) => {
+            let db = cms.db.lock().unwrap();
+            let items: Vec<Json> = db["generatedPlugins"].as_array().cloned()
+                .unwrap_or_default().iter().map(plugin_summary).collect();
+            ok(json!({"items": items}))
+        }
+        ("POST", [g]) if g == "generate" => {
+            if let Err(r) = auth.require("ai:generate") { return r; }
+            let prompt = body["prompt"].as_str().unwrap_or("").trim().to_string();
+            if prompt.is_empty() {
+                return fail(400, "validation", "prompt 不能为空");
+            }
+            let history = vec![json!({"role": "user", "content": prompt})];
+            let (manifest, code, source) =
+                generate_package(cms, &history, body["providerId"].as_str()).await;
+            let issues = crate::genplugin::validate_package(
+                &manifest, &code, &crate::cms::tool_infos(&cms.kernel));
+            let trial = if issues.is_empty() {
+                match serde_json::from_value::<cms_kernel::Manifest>(manifest.clone()) {
+                    Ok(m) => cms.trial_plugin(&m, &code).await,
+                    Err(e) => json!({"ok": false, "error": e.to_string()}),
+                }
+            } else {
+                json!({"ok": false, "error": "静态检查未通过，未试运行"})
+            };
+            let id = manifest["id"].as_str().unwrap_or("ai.plugin").to_string();
+            let record = json!({
+                "id": id, "manifest": manifest, "code": code,
+                "status": "draft", "source": source, "prompt": prompt,
+                "history": history, "issues": issues, "trial": trial,
+                "createdAt": now(), "updatedAt": now(),
+            });
+            {
+                let mut db = cms.db.lock().unwrap();
+                if db["generatedPlugins"].is_null() {
+                    db["generatedPlugins"] = json!([]);
+                }
+                let list = db["generatedPlugins"].as_array_mut().unwrap();
+                if let Some(existing) = list.iter_mut().find(|p| p["id"] == id) {
+                    if existing["status"] == "installed" {
+                        return fail(409, "conflict",
+                            "同 id 插件已安装，请用「迭代」修改或先删除");
+                    }
+                    *existing = record.clone();
+                } else {
+                    list.push(record.clone());
+                }
+                audit(&mut db, &auth.actor, "ai.plugin.generate", &id, &source);
+            }
+            cms.save();
+            created(json!({"plugin": plugin_summary(&record), "code": record["code"],
+                           "manifest": record["manifest"]}))
+        }
+        ("GET", [id]) => {
+            let db = cms.db.lock().unwrap();
+            match db["generatedPlugins"].as_array().cloned().unwrap_or_default()
+                .iter().find(|p| p["id"] == *id)
+            {
+                Some(p) => ok(json!({"plugin": plugin_summary(p), "code": p["code"],
+                                     "manifest": p["manifest"], "history": p["history"]})),
+                None => fail(404, "not_found", "生成插件不存在"),
+            }
+        }
+        ("POST", [id, r]) if r == "refine" => {
+            if let Err(r) = auth.require("ai:generate") { return r; }
+            let instruction = body["prompt"].as_str().unwrap_or("").trim().to_string();
+            if instruction.is_empty() {
+                return fail(400, "validation", "prompt 不能为空");
+            }
+            let mut history = {
+                let db = cms.db.lock().unwrap();
+                match db["generatedPlugins"].as_array().cloned().unwrap_or_default()
+                    .iter().find(|p| p["id"] == *id)
+                {
+                    Some(p) => p["history"].as_array().cloned().unwrap_or_default(),
+                    None => return fail(404, "not_found", "生成插件不存在"),
+                }
+            };
+            history.push(json!({"role": "user", "content":
+                format!("在上一个插件基础上修改（保持 id 不变：{id}）：{instruction}")}));
+            let (mut manifest, code, source) =
+                generate_package(cms, &history, body["providerId"].as_str()).await;
+            manifest["id"] = json!(id);
+            let issues = crate::genplugin::validate_package(
+                &manifest, &code, &crate::cms::tool_infos(&cms.kernel));
+            let trial = if issues.is_empty() {
+                match serde_json::from_value::<cms_kernel::Manifest>(manifest.clone()) {
+                    Ok(m) => cms.trial_plugin(&m, &code).await,
+                    Err(e) => json!({"ok": false, "error": e.to_string()}),
+                }
+            } else {
+                json!({"ok": false, "error": "静态检查未通过，未试运行"})
+            };
+            let was_installed = {
+                let mut db = cms.db.lock().unwrap();
+                let list = db["generatedPlugins"].as_array_mut().unwrap();
+                let Some(rec) = list.iter_mut().find(|p| p["id"] == *id) else {
+                    return fail(404, "not_found", "生成插件不存在");
+                };
+                let was = rec["status"] == "installed";
+                rec["manifest"] = manifest.clone();
+                rec["code"] = json!(code);
+                rec["source"] = json!(source);
+                rec["history"] = json!(history);
+                rec["issues"] = json!(issues);
+                rec["trial"] = trial;
+                rec["status"] = json!("draft");
+                rec["updatedAt"] = json!(now());
+                audit(&mut db, &auth.actor, "ai.plugin.refine", id, &source);
+                was
+            };
+            if was_installed {
+                cms.kernel.remove_plugin(id);
+            }
+            cms.save();
+            let db = cms.db.lock().unwrap();
+            let rec = db["generatedPlugins"].as_array().unwrap()
+                .iter().find(|p| p["id"] == *id).unwrap().clone();
+            ok(json!({"plugin": plugin_summary(&rec), "code": rec["code"],
+                      "manifest": rec["manifest"]}))
+        }
+        ("POST", [id, r]) if r == "install" => {
+            if let Err(r) = auth.require("plugin:manage") { return r; }
+            let record = {
+                let db = cms.db.lock().unwrap();
+                db["generatedPlugins"].as_array().cloned().unwrap_or_default()
+                    .into_iter().find(|p| p["id"] == *id)
+            };
+            let Some(record) = record else {
+                return fail(404, "not_found", "生成插件不存在");
+            };
+            if !record["issues"].as_array().map(|a| a.is_empty()).unwrap_or(false) {
+                return fail(422, "validation", "静态检查未通过，不能安装");
+            }
+            if record["trial"]["ok"].as_bool() != Some(true) {
+                return fail(422, "trial_failed", "沙箱试运行未通过，不能安装");
+            }
+            // 权限审批：approvedCaps 必须覆盖 manifest 申请的全部能力
+            let approved: Vec<String> = body["approvedCaps"].as_array().cloned()
+                .unwrap_or_default().iter()
+                .filter_map(|c| c.as_str().map(|s| s.to_string())).collect();
+            let required: Vec<String> = record["manifest"]["permissions"]
+                .as_array().cloned().unwrap_or_default().iter()
+                .filter_map(|c| c.as_str().map(|s| s.to_string())).collect();
+            let missing: Vec<&String> = required.iter()
+                .filter(|c| !approved.contains(c)).collect();
+            if !missing.is_empty() {
+                return fail(403, "approval_required",
+                    &format!("未批准能力: {}", missing.iter().map(|s| s.as_str())
+                        .collect::<Vec<_>>().join(", ")));
+            }
+            let manifest: cms_kernel::Manifest =
+                match serde_json::from_value(record["manifest"].clone()) {
+                    Ok(m) => m,
+                    Err(e) => return fail(422, "validation", &e.to_string()),
+                };
+            cms.kernel.remove_plugin(id);
+            cms.register_sandbox_plugin(
+                manifest, record["code"].as_str().unwrap_or("").to_string(), "ai-generated");
+            {
+                let mut db = cms.db.lock().unwrap();
+                if let Some(rec) = db["generatedPlugins"].as_array_mut().unwrap()
+                    .iter_mut().find(|p| p["id"] == *id)
+                {
+                    rec["status"] = json!("installed");
+                    rec["approvedCaps"] = json!(approved);
+                    rec["updatedAt"] = json!(now());
+                }
+                audit(&mut db, &auth.actor, "ai.plugin.install", id,
+                      &required.join(","));
+            }
+            cms.save();
+            ok(json!({"ok": true, "id": id,
+                      "fiberState": format!("{:?}", cms.kernel.fiber_state(id))}))
+        }
+        ("POST", [id, r]) if r == "disable" => {
+            if let Err(r) = auth.require("plugin:manage") { return r; }
+            cms.kernel.disable_plugin(id);
+            {
+                let mut db = cms.db.lock().unwrap();
+                if let Some(rec) = db["generatedPlugins"].as_array_mut().unwrap()
+                    .iter_mut().find(|p| p["id"] == *id)
+                {
+                    rec["status"] = json!("disabled");
+                    rec["updatedAt"] = json!(now());
+                }
+                audit(&mut db, &auth.actor, "ai.plugin.disable", id, "");
+            }
+            cms.save();
+            ok(json!({"ok": true}))
+        }
+        ("DELETE", [id]) => {
+            if let Err(r) = auth.require("plugin:manage") { return r; }
+            cms.kernel.remove_plugin(id);
+            {
+                let mut db = cms.db.lock().unwrap();
+                if db["generatedPlugins"].is_array() {
+                    db["generatedPlugins"] = json!(
+                        db["generatedPlugins"].as_array().cloned().unwrap_or_default()
+                            .into_iter().filter(|p| p["id"] != *id).collect::<Vec<_>>());
+                }
+                audit(&mut db, &auth.actor, "ai.plugin.delete", id, "");
+            }
+            cms.save();
+            ok(json!({"ok": true}))
+        }
+        ("GET", [id, r]) if r == "export" => {
+            let db = cms.db.lock().unwrap();
+            match db["generatedPlugins"].as_array().cloned().unwrap_or_default()
+                .iter().find(|p| p["id"] == *id)
+            {
+                Some(p) => ok(json!({
+                    "plugin.json": p["manifest"],
+                    "index.js": p["code"],
+                    "note": "把 plugin.json 与 index.js 放到 plugins/<name>/ 即可作为目录插件加载",
+                })),
+                None => fail(404, "not_found", "生成插件不存在"),
+            }
         }
         _ => fail(404, "not_found", "路由不存在"),
     }

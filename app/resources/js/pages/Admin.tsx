@@ -1,4 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+    Btn, Check, CommandPalette, SelectBox, SwitchToggle, TabsBar, TextArea,
+    TextInput, Toasts, btnCls, cardCls, dangerCls, inputCls, labelCls,
+    notifyToast, primaryCls,
+} from '../components/ui';
+import { createAgent, registerTools } from '@ui-sdk/react/agent';
 
 /* Lumen CMS 完整后台：schema 驱动（导航/列表/表单由内容模型生成），
    功能面参考 OvertCMS Default Admin；插件页面走 Schema UI 声明式渲染。 */
@@ -37,12 +43,12 @@ async function callTool(name: string, params: Json, role: string): Promise<Json>
     return j.result;
 }
 
-const btn = 'rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:hover:bg-slate-800';
-const primary = 'rounded-lg bg-indigo-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-50';
-const danger = 'rounded-lg border border-red-300 bg-white px-3 py-1.5 text-sm text-red-600 hover:bg-red-50 dark:bg-slate-900';
-const input = 'w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900';
-const label = 'mb-1 block text-sm font-medium text-slate-700 dark:text-slate-300';
-const card = 'rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900';
+const btn = btnCls;
+const primary = primaryCls;
+const danger = dangerCls;
+const input = inputCls;
+const label = labelCls;
+const card = cardCls;
 const badge = 'inline-block rounded-full bg-slate-100 px-2 py-0.5 text-xs dark:bg-slate-800';
 
 function statusBadge(s: string) {
@@ -109,7 +115,7 @@ function SchemaNode({ node, scope, role, refresh, notify }: Json) {
                 <tbody>{rows.map((row: Json, i: number) => <tr key={i}>
                     {cols.map((c: Json, j: number) => <td key={j} className="border-b px-2 py-1">{String(row[c.key || c.field] ?? '—')}</td>)}
                     {(node.rowActions || node.rowAction) && <td className="border-b px-2 py-1">{(node.rowActions || [node.rowAction]).map((a: Json, k: number) => (
-                        <button key={k} className={btn} disabled={busy} onClick={async () => {
+                        <Btn variant="ghost" key={k} className={btn} disabled={busy} onClick={async () => {
                             if (a.confirm && !confirm(a.confirm)) return;
                             setBusy(true);
                             try {
@@ -117,7 +123,7 @@ function SchemaNode({ node, scope, role, refresh, notify }: Json) {
                                 for (const [pk, pv] of Object.entries(a.params || {})) params[pk] = resolve(pv, { ...scope, row });
                                 await callTool(a.tool, params, role); notify('已执行'); refresh();
                             } catch (e: Json) { notify(e.message); } finally { setBusy(false); }
-                        }}>{a.label}</button>))}</td>}
+                        }}>{a.label}</Btn>))}</td>}
                 </tr>)}</tbody></table></div>;
         }
         case 'chart': {
@@ -128,12 +134,12 @@ function SchemaNode({ node, scope, role, refresh, notify }: Json) {
                     <div className="w-full rounded-t bg-indigo-500" style={{ height: `${(Number(d.value ?? d) / max) * 100}%` }} />
                     <span className="text-xs text-slate-500">{d.label ?? i}</span></div>))}</div>;
         }
-        case 'button': return <button className={primary} disabled={busy} onClick={async () => {
+        case 'button': return <Btn variant="primary" disabled={busy} onClick={async () => {
             if (node.action?.confirm && !confirm(node.action.confirm)) return;
             setBusy(true);
             try { await callTool(node.action.tool, node.action.params || {}, role); notify('已执行'); refresh(); }
             catch (e: Json) { notify(e.message); } finally { setBusy(false); }
-        }}>{node.label}</button>;
+        }}>{node.label}</Btn>;
         default: return <div className="text-sm text-slate-400">[{node.type}]</div>;
     }
 }
@@ -168,20 +174,20 @@ function RichText({ value, onChange }: Json) {
         <div className="flex flex-wrap gap-1 border-b border-slate-200 p-1 dark:border-slate-800">
             {[['B', 'bold'], ['I', 'italic'], ['U', 'underline'], ['H2', 'formatBlock:h2'], ['H3', 'formatBlock:h3'],
               ['• 列表', 'insertUnorderedList'], ['1. 列表', 'insertOrderedList'], ['引用', 'formatBlock:blockquote']]
-                .map(([t, c]) => <button key={c} type="button" className="rounded px-2 py-0.5 text-sm hover:bg-slate-100 dark:hover:bg-slate-800"
-                    onClick={() => c.includes(':') ? cmd(c.split(':')[0], c.split(':')[1]) : cmd(c)}>{t}</button>)}
-            <button type="button" className="rounded px-2 py-0.5 text-sm hover:bg-slate-100 dark:hover:bg-slate-800"
-                onClick={() => { const u = prompt('链接 URL'); if (u) cmd('createLink', u); }}>链接</button>
-            <button type="button" className="rounded px-2 py-0.5 text-sm hover:bg-slate-100 dark:hover:bg-slate-800"
+                .map(([t, c]) => <Btn variant="ghost" key={c} type="button" className="rounded px-2 py-0.5 text-sm hover:bg-slate-100 dark:hover:bg-slate-800"
+                    onClick={() => c.includes(':') ? cmd(c.split(':')[0], c.split(':')[1]) : cmd(c)}>{t}</Btn>)}
+            <Btn variant="ghost" type="button" className="rounded px-2 py-0.5 text-sm hover:bg-slate-100 dark:hover:bg-slate-800"
+                onClick={() => { const u = prompt('链接 URL'); if (u) cmd('createLink', u); }}>链接</Btn>
+            <Btn variant="ghost" type="button" className="rounded px-2 py-0.5 text-sm hover:bg-slate-100 dark:hover:bg-slate-800"
                 onClick={() => {
                     const block = prompt('插入 CMS 块类型（如 block_hero）');
                     if (block) cmd('insertHTML', `<cms-block type="${block}" data-props='{}'></cms-block><p></p>`);
-                }}>+ CMS 块</button>
-            <button type="button" className="ml-auto rounded px-2 py-0.5 text-sm hover:bg-slate-100 dark:hover:bg-slate-800"
-                onClick={() => setHtml(!html)}>{html ? '可视化' : 'HTML'}</button>
+                }}>+ CMS 块</Btn>
+            <Btn variant="ghost" type="button" className="ml-auto rounded px-2 py-0.5 text-sm hover:bg-slate-100 dark:hover:bg-slate-800"
+                onClick={() => setHtml(!html)}>{html ? '可视化' : 'HTML'}</Btn>
         </div>
         {html
-            ? <textarea className="w-full p-3 font-mono text-sm dark:bg-slate-900" rows={8} value={value || ''}
+            ? <TextArea className="w-full p-3 font-mono text-sm dark:bg-slate-900" rows={8} value={value || ''}
                 onChange={(e) => onChange(e.target.value)} />
             : <div ref={ref} contentEditable suppressContentEditableWarning
                 className="min-h-32 p-3 text-sm outline-none [&_h2]:text-xl [&_h2]:font-bold [&_h3]:text-lg [&_h3]:font-semibold"
@@ -210,43 +216,39 @@ function FieldEditor({ field, value, onChange, components, postType }: Json) {
         </div>
     );
     switch (ty) {
-        case 'text': return wrap(<textarea className={input} rows={3} value={value || ''} onChange={(e) => onChange(e.target.value)} />);
+        case 'text': return wrap(<TextArea rows={3} value={value || ''} onChange={(e) => onChange(e.target.value)} />);
         case 'rich_html': return wrap(<RichText value={value} onChange={onChange} />);
-        case 'number': return wrap(<input type="number" className={input} value={value ?? ''}
+        case 'number': return wrap(<TextInput type="number"  value={value ?? ''}
             onChange={(e) => onChange(e.target.value === '' ? null : Number(e.target.value))} />);
         case 'boolean': return wrap(<label className="flex items-center gap-2 text-sm">
-            <input type="checkbox" checked={!!value} onChange={(e) => onChange(e.target.checked)} /> 是</label>);
-        case 'date': return wrap(<input type="date" className={input} value={value || ''} onChange={(e) => onChange(e.target.value)} />);
-        case 'datetime': return wrap(<input type="datetime-local" className={input} value={value || ''} onChange={(e) => onChange(e.target.value)} />);
-        case 'time': return wrap(<input type="time" className={input} value={value || ''} onChange={(e) => onChange(e.target.value)} />);
+            <SwitchToggle checked={!!value} onChange={(checked: boolean) => onChange(checked)} ariaLabel="是" /> 是</label>);
+        case 'date': return wrap(<TextInput type="date"  value={value || ''} onChange={(e) => onChange(e.target.value)} />);
+        case 'datetime': return wrap(<TextInput type="datetime-local"  value={value || ''} onChange={(e) => onChange(e.target.value)} />);
+        case 'time': return wrap(<TextInput type="time"  value={value || ''} onChange={(e) => onChange(e.target.value)} />);
         case 'select': {
             const opts = field.constraints?.options || [];
-            return wrap(<select className={input} value={value || ''} onChange={(e) => onChange(e.target.value)}>
-                <option value="">（未选）</option>
-                {opts.map((o: Json) => <option key={o.value} value={o.value}>{o.label || o.value}</option>)}
-            </select>);
+            return wrap(<SelectBox ariaLabel={field.label || field.key} placeholder="（未选）" value={value || ''}
+                onChange={(v: string) => onChange(v)}
+                options={opts.map((o: Json) => ({ value: o.value, label: o.label || o.value }))} />);
         }
-        case 'reference': return wrap(<select className={input} value={value ?? ''}
-            onChange={(e) => onChange(e.target.value ? Number(e.target.value) : null)}>
-            <option value="">（未选）</option>
-            {options.map((o: Json) => <option key={o.id} value={o.id}>{o.label}（{o.postType}）</option>)}
-        </select>);
+        case 'reference': return wrap(<SelectBox ariaLabel={field.label || field.key} placeholder="（未选）" value={value ?? ''}
+            onChange={(v: string) => onChange(v ? Number(v) : null)}
+            options={options.map((o: Json) => ({ value: o.id, label: `${o.label}（${o.postType}）` }))} />);
         case 'image': case 'audio': case 'video': case 'file': {
             const current = media.find((m) => String(m.id) === String(value));
             return wrap(<div className="space-y-2">
                 {current?.dataUrl && ty === 'image' && <img src={current.dataUrl} alt={current.alt} className="h-24 rounded-lg object-cover" />}
-                <select className={input} value={value ?? ''} onChange={(e) => onChange(e.target.value ? Number(e.target.value) : null)}>
-                    <option value="">（从媒体库选择）</option>
-                    {media.map((m: Json) => <option key={m.id} value={m.id}>{m.filename}</option>)}
-                </select>
-                <input className={input} placeholder="或直接填 URL" value={typeof value === 'string' ? value : ''}
+                <SelectBox ariaLabel="从媒体库选择" placeholder="（从媒体库选择）" value={value ?? ''}
+                    onChange={(v: string) => onChange(v ? Number(v) : null)}
+                    options={media.map((m: Json) => ({ value: m.id, label: m.filename }))} />
+                <TextInput  placeholder="或直接填 URL" value={typeof value === 'string' ? value : ''}
                     onChange={(e) => onChange(e.target.value)} />
             </div>);
         }
         case 'object': {
             const comp = components?.find((c: Json) => c.slug === field.constraints?.componentRef);
             const subFields = comp?.fields || field.constraints?.fields || [];
-            if (!subFields.length) return wrap(<textarea className={`${input} font-mono`} rows={4}
+            if (!subFields.length) return wrap(<TextArea className="font-mono" rows={4}
                 value={JSON.stringify(value || {}, null, 2)}
                 onChange={(e) => { try { onChange(JSON.parse(e.target.value)); } catch { /* typing */ } }} />);
             return wrap(<div className="space-y-3 rounded-lg border border-slate-200 p-3 dark:border-slate-800">
@@ -260,21 +262,21 @@ function FieldEditor({ field, value, onChange, components, postType }: Json) {
             const itemType = field.constraints?.of?.type || 'string';
             return wrap(<div className="space-y-2">
                 {items.map((it, i) => <div key={i} className="flex gap-2">
-                    <input className={input} value={typeof it === 'object' ? JSON.stringify(it) : it ?? ''}
+                    <TextInput  value={typeof it === 'object' ? JSON.stringify(it) : it ?? ''}
                         onChange={(e) => {
                             const next = [...items];
                             next[i] = itemType === 'number' ? Number(e.target.value) : e.target.value;
                             onChange(next);
                         }} />
-                    <button className={btn} onClick={() => onChange(items.filter((_, j) => j !== i))}>删</button>
+                    <Btn onClick={() => onChange(items.filter((_, j) => j !== i))}>删</Btn>
                 </div>)}
-                <button className={btn} onClick={() => onChange([...items, itemType === 'number' ? 0 : ''])}>+ 添加</button>
+                <Btn onClick={() => onChange([...items, itemType === 'number' ? 0 : ''])}>+ 添加</Btn>
             </div>);
         }
-        case 'json': return wrap(<textarea className={`${input} font-mono`} rows={5}
+        case 'json': return wrap(<TextArea className="font-mono" rows={5}
             value={typeof value === 'string' ? value : JSON.stringify(value ?? {}, null, 2)}
             onChange={(e) => { try { onChange(JSON.parse(e.target.value)); } catch { onChange(e.target.value); } }} />);
-        default: return wrap(<input className={input} value={value ?? ''}
+        default: return wrap(<TextInput  value={value ?? ''}
             placeholder={field.constraints?.placeholder || ''} onChange={(e) => onChange(e.target.value)} />);
     }
 }
@@ -300,7 +302,7 @@ function Dashboard({ schema, go, notify }: Json) {
                 {cov?.missing?.length > 0 && <div className="mt-1 text-xs text-amber-600">缺失：{cov.missing.slice(0, 3).join('、')}</div>}</div>
             <div className={card}><div className="text-3xl font-bold">MCP</div>
                 <div className="text-sm text-slate-500">/mcp · Agent 平面 /agent/v1</div>
-                <button className={`${btn} mt-2`} onClick={() => go('agents')}>管理 Agent 访问</button></div>
+                <Btn className="mt-2" onClick={() => go('agents')}>管理 Agent 访问</Btn></div>
         </div>
         <div className={card}>
             <h2 className="mb-3 font-semibold">内容模型</h2>
@@ -310,8 +312,8 @@ function Dashboard({ schema, go, notify }: Json) {
                         <div><div className="font-medium">{pt.pluralName} <span className={badge}>{pt.kind}</span></div>
                             <div className="text-xs text-slate-500">{pt.slug} · {pt.fields?.length} 字段 · {pt.instruction}</div></div>
                         <div className="flex gap-2">
-                            <button className={btn} onClick={() => go(pt.kind === 'singleton' ? `singleton:${pt.slug}` : `content:${pt.slug}`)}>打开</button>
-                            {pt.kind === 'collection' && <button className={primary} onClick={() => go(`edit:${pt.slug}:new`)}>新建</button>}
+                            <Btn onClick={() => go(pt.kind === 'singleton' ? `singleton:${pt.slug}` : `content:${pt.slug}`)}>打开</Btn>
+                            {pt.kind === 'collection' && <Btn variant="primary" onClick={() => go(`edit:${pt.slug}:new`)}>新建</Btn>}
                         </div>
                     </div>))}
             </div>
@@ -319,12 +321,12 @@ function Dashboard({ schema, go, notify }: Json) {
         <div className={card}>
             <h2 className="mb-3 font-semibold">Starter 模板（一键安装 schema + seed）</h2>
             <div className="flex flex-wrap gap-2">
-                {templates.map((t: Json) => <button key={t.slug} className={btn} onClick={async () => {
+                {templates.map((t: Json) => <Btn variant="ghost" key={t.slug} className={btn} onClick={async () => {
                     try {
                         const r = await api(`${apiBase}/templates/${t.slug}/install`, { method: 'POST', body: {} });
                         notify(`模板 ${t.name} 已安装（seed ${r.seeded} 条），刷新页面查看新模型`);
                     } catch (e: Json) { notify(e.message); }
-                }}>{t.name} · {t.summary}</button>)}
+                }}>{t.name} · {t.summary}</Btn>)}
             </div>
         </div>
         <div className={card}>
@@ -369,31 +371,30 @@ function ContentList({ pt, go, notify }: Json) {
     return <div className="space-y-4">
         <div className="flex items-center justify-between">
             <h1 className="text-2xl font-bold">{pt.pluralName}</h1>
-            <button className={primary} onClick={() => go(`edit:${pt.slug}:new`)}>+ 新建{pt.singularName}</button>
+            <Btn variant="primary" onClick={() => go(`edit:${pt.slug}:new`)}>+ 新建{pt.singularName}</Btn>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-            {[['all', '全部'], ['draft', '草稿'], ['scheduled', '定时'], ['published', '已发布'], ['archived', '已归档'], ['trashed', '回收站']]
-                .map(([v, t]) => <button key={v} onClick={() => setStatus(v)}
-                    className={status === v ? primary : btn}>{t}</button>)}
-            <input className={`${input} max-w-56`} placeholder="搜索…" value={q} onChange={(e) => setQ(e.target.value)} />
+            <TabsBar ariaLabel="条目状态" value={status} onChange={setStatus}
+                items={[['all', '全部'], ['draft', '草稿'], ['scheduled', '定时'], ['published', '已发布'], ['archived', '已归档'], ['trashed', '回收站']]
+                    .map(([v, t]) => ({ value: v, label: t }))} />
+            <TextInput className="max-w-56" placeholder="搜索…" value={q} onChange={(e) => setQ(e.target.value)} />
             {selected.size > 0 && <>
                 <span className="text-sm text-slate-500">已选 {selected.size}</span>
                 {['publish', 'unpublish', 'archive', 'restore'].map((a) =>
-                    <button key={a} className={btn} onClick={() => batch(a)}>{a}</button>)}
+                    <Btn variant="ghost" key={a} className={btn} onClick={() => batch(a)}>{a}</Btn>)}
             </>}
         </div>
         <div className={`${card} overflow-auto p-0`}>
             <table className="w-full text-sm">
                 <thead><tr className="border-b text-left dark:border-slate-800">
-                    <th className="p-3"><input type="checkbox" onChange={(e) =>
-                        setSelected(e.target.checked ? new Set(items.map((i) => i.id)) : new Set())} /></th>
+                    <th className="p-3"><Check ariaLabel="全选" onChange={(checked: boolean) => setSelected(checked ? new Set(items.map((i) => i.id)) : new Set())} /></th>
                     <th className="p-3">标题</th><th className="p-3">Slug</th><th className="p-3">状态</th>
                     <th className="p-3">语言</th><th className="p-3">更新</th><th className="p-3">操作</th></tr></thead>
                 <tbody>
                     {items.map((e) => <tr key={e.id} className="border-b last:border-0 dark:border-slate-800">
-                        <td className="p-3"><input type="checkbox" checked={selected.has(e.id)} onChange={(ev) => {
+                        <td className="p-3"><Check ariaLabel="选择条目" checked={selected.has(e.id)} onChange={(checked: boolean) => {
                             const next = new Set(selected);
-                            ev.target.checked ? next.add(e.id) : next.delete(e.id);
+                            checked ? next.add(e.id) : next.delete(e.id);
                             setSelected(next);
                         }} /></td>
                         <td className="p-3 font-medium">{e.title}{e.hasUnpublishedChanges && <span className="ml-2 text-xs text-amber-600">未发布修改</span>}</td>
@@ -402,14 +403,14 @@ function ContentList({ pt, go, notify }: Json) {
                         <td className="p-3">{e.locale}</td>
                         <td className="p-3 text-slate-500">{fmtTime(e.updatedAt)}</td>
                         <td className="p-3"><div className="flex flex-wrap gap-1">
-                            <button className={btn} onClick={() => go(`edit:${pt.slug}:${e.id}`)}>编辑</button>
+                            <Btn onClick={() => go(`edit:${pt.slug}:${e.id}`)}>编辑</Btn>
                             {e.status !== 'published' && e.status !== 'trashed' &&
-                                <button className={btn} onClick={() => act(e.id, 'publish')}>发布</button>}
-                            {e.status === 'published' && <button className={btn} onClick={() => act(e.id, 'unpublish')}>下线</button>}
+                                <Btn onClick={() => act(e.id, 'publish')}>发布</Btn>}
+                            {e.status === 'published' && <Btn onClick={() => act(e.id, 'unpublish')}>下线</Btn>}
                             {e.status === 'trashed'
-                                ? <><button className={btn} onClick={() => act(e.id, 'restore')}>恢复</button>
-                                    <button className={danger} onClick={() => act(e.id, 'purge')}>永久删除</button></>
-                                : <button className={btn} onClick={() => act(e.id, 'trash')}>回收站</button>}
+                                ? <><Btn onClick={() => act(e.id, 'restore')}>恢复</Btn>
+                                    <Btn variant="danger" onClick={() => act(e.id, 'purge')}>永久删除</Btn></>
+                                : <Btn onClick={() => act(e.id, 'trash')}>回收站</Btn>}
                         </div></td>
                     </tr>)}
                     {!items.length && <tr><td colSpan={7} className="p-6 text-center text-slate-400">暂无内容</td></tr>}
@@ -477,7 +478,7 @@ function EntryEditor({ pt, entryId, components, go, notify }: Json) {
     return <div className="space-y-4">
         <div className="flex items-center justify-between">
             <h1 className="text-2xl font-bold">{isNew ? `新建${pt.singularName}` : `编辑${pt.singularName}`}</h1>
-            {!isSingleton && <button className={btn} onClick={() => go(`content:${pt.slug}`)}>← 返回列表</button>}
+            {!isSingleton && <Btn onClick={() => go(`content:${pt.slug}`)}>← 返回列表</Btn>}
         </div>
         <div className="grid gap-4 lg:grid-cols-[1fr_300px]">
             <div className={`${card} space-y-4`}>
@@ -486,9 +487,9 @@ function EntryEditor({ pt, entryId, components, go, notify }: Json) {
                         onChange={(v: Json) => setData({ ...data, [f.key]: v })} />
                 ))}
                 {!isSingleton && <div><label className={label}>Slug</label>
-                    <input className={input} value={slug} onChange={(e) => setSlug(e.target.value)} placeholder="留空自动生成" /></div>}
+                    <TextInput  value={slug} onChange={(e) => setSlug(e.target.value)} placeholder="留空自动生成" /></div>}
                 <div><label className={label}>修订说明</label>
-                    <input className={input} value={message} onChange={(e) => setMessage(e.target.value)} placeholder="本次修改说明（进版本历史）" /></div>
+                    <TextInput  value={message} onChange={(e) => setMessage(e.target.value)} placeholder="本次修改说明（进版本历史）" /></div>
             </div>
             <div className="space-y-4">
                 <div className={card}>
@@ -500,19 +501,19 @@ function EntryEditor({ pt, entryId, components, go, notify }: Json) {
                         {entry.hasUnpublishedChanges && <div className="text-amber-600">有未发布修改</div>}
                     </div>}
                     <div className="flex flex-col gap-2">
-                        <button className={btn} onClick={() => save()}>保存草稿</button>
-                        <button className={primary} onClick={() => save('publish')}>发布</button>
+                        <Btn onClick={() => save()}>保存草稿</Btn>
+                        <Btn variant="primary" onClick={() => save('publish')}>发布</Btn>
                         {!isSingleton && <>
-                            <button className={btn} onClick={() => save('schedule')}>定时发布（+1h）</button>
+                            <Btn onClick={() => save('schedule')}>定时发布（+1h）</Btn>
                             {!isNew && <>
-                                <button className={btn} onClick={() => transition('unpublish')}>下线</button>
-                                <button className={btn} onClick={() => transition('archive')}>归档</button>
-                                <button className={btn} onClick={preview}>生成预览链接</button>
-                                <button className={btn} onClick={loadVersions}>版本历史</button>
-                                <button className={danger} onClick={async () => {
+                                <Btn onClick={() => transition('unpublish')}>下线</Btn>
+                                <Btn onClick={() => transition('archive')}>归档</Btn>
+                                <Btn onClick={preview}>生成预览链接</Btn>
+                                <Btn onClick={loadVersions}>版本历史</Btn>
+                                <Btn variant="danger" onClick={async () => {
                                     await api(`${apiBase}/collections/${pt.slug}/entries/${entryId}`, { method: 'DELETE' });
                                     notify('已移入回收站'); go(`content:${pt.slug}`);
-                                }}>移入回收站</button>
+                                }}>移入回收站</Btn>
                             </>}
                         </>}
                     </div>
@@ -533,15 +534,15 @@ function EntryEditor({ pt, entryId, components, go, notify }: Json) {
         </div>
         {showVersions && <div className={card}>
             <div className="mb-3 flex justify-between"><h3 className="font-semibold">版本历史</h3>
-                <button className={btn} onClick={() => setShowVersions(false)}>关闭</button></div>
+                <Btn onClick={() => setShowVersions(false)}>关闭</Btn></div>
             <ul className="space-y-2 text-sm">
                 {versions.map((v: Json) => <li key={v.version} className="flex items-center justify-between border-b pb-2 dark:border-slate-800">
                     <span>v{v.version} · {v.message} · {v.actor} · {fmtTime(v.at)}</span>
-                    <button className={btn} onClick={async () => {
+                    <Btn onClick={async () => {
                         const e = await api(`${apiBase}/collections/${pt.slug}/entries/${entryId}/versions/${v.version}/restore`,
                             { method: 'POST', body: {} });
                         setEntry(e); setData(e.draftData); notify(`已恢复到 v${v.version}`);
-                    }}>恢复</button>
+                    }}>恢复</Btn>
                 </li>)}
             </ul>
         </div>}
@@ -579,19 +580,19 @@ function MediaLibrary({ notify }: Json) {
         </div>
         <div className="flex gap-2">
             {[['', '全部'], ['image', '图片'], ['audio', '音频'], ['video', '视频'], ['file', '文件']]
-                .map(([v, t]) => <button key={v} className={kind === v ? primary : btn} onClick={() => setKind(v)}>{t}</button>)}
-            <input className={`${input} max-w-56`} placeholder="搜索文件名/alt" value={q} onChange={(e) => setQ(e.target.value)} />
-            <button className={btn} onClick={async () => {
+                .map(([v, t]) => <Btn variant="ghost" key={v} className={kind === v ? primary : btn} onClick={() => setKind(v)}>{t}</Btn>)}
+            <TextInput className="max-w-56" placeholder="搜索文件名/alt" value={q} onChange={(e) => setQ(e.target.value)} />
+            <Btn onClick={async () => {
                 const url = prompt('远程媒体 URL（登记元数据）');
                 if (!url) return;
                 await api(`${apiBase}/media`, { method: 'POST', body: {
                     filename: url.split('/').pop(), mimeType: 'image/jpeg', url, alt: '' } });
                 load();
-            }}>URL 导入</button>
+            }}>URL 导入</Btn>
         </div>
         <div className="grid gap-4 lg:grid-cols-[1fr_320px]">
             <div className="grid grid-cols-2 gap-3 md:grid-cols-3">
-                {items.map((m) => <button key={m.id} onClick={() => setSelected(m)}
+                {items.map((m) => <Btn variant="ghost" key={m.id} onClick={() => setSelected(m)}
                     className={`${card} text-left ${selected?.id === m.id ? 'ring-2 ring-indigo-500' : ''}`}>
                     {m.dataUrl && m.kind === 'image'
                         ? <img src={m.dataUrl} alt={m.alt} className="mb-2 h-28 w-full rounded object-cover" />
@@ -599,7 +600,7 @@ function MediaLibrary({ notify }: Json) {
                             {m.kind === 'image' ? '🖼' : m.kind === 'video' ? '🎬' : m.kind === 'audio' ? '🎵' : '📄'}</div>}
                     <div className="truncate text-sm font-medium">{m.filename}</div>
                     <div className="text-xs text-slate-500">{m.kind} · {(m.byteSize / 1024).toFixed(1)} KB</div>
-                </button>)}
+                </Btn>)}
                 {!items.length && <div className="text-slate-400">暂无媒体</div>}
             </div>
             {selected && <div className={`${card} h-fit space-y-3`}>
@@ -616,22 +617,22 @@ function MediaLibrary({ notify }: Json) {
                 <div className="text-xs text-slate-500">SHA-256 {String(selected.sha256).slice(0, 16)}… · {fmtTime(selected.createdAt)} · {selected.createdBy}</div>
                 {['alt', 'caption', 'title', 'credit'].map((k) => (
                     <div key={k}><label className={label}>{k}</label>
-                        <input className={input} value={selected[k] || ''}
+                        <TextInput  value={selected[k] || ''}
                             onChange={(e) => setSelected({ ...selected, [k]: e.target.value })} /></div>
                 ))}
                 <div className="flex gap-2">
-                    <button className={primary} onClick={async () => {
+                    <Btn variant="primary" onClick={async () => {
                         const m = await api(`${apiBase}/media/${selected.id}`, { method: 'PATCH', body: selected });
                         setSelected(m); notify('已保存'); load();
-                    }}>保存</button>
-                    <button className={danger} onClick={async () => {
+                    }}>保存</Btn>
+                    <Btn variant="danger" onClick={async () => {
                         try { await api(`${apiBase}/media/${selected.id}`, { method: 'DELETE' }); }
                         catch (e: Json) {
                             if (!confirm(`${e.message}。强制删除？`)) return;
                             await api(`${apiBase}/media/${selected.id}?force=true`, { method: 'DELETE' });
                         }
                         setSelected(null); load(); notify('已删除');
-                    }}>删除</button>
+                    }}>删除</Btn>
                 </div>
             </div>}
         </div>
@@ -656,44 +657,41 @@ function FieldsBuilder({ fields, setFields }: Json) {
         {fields.map((f: Json, i: number) => (
             <div key={i} className="rounded-lg border border-slate-200 p-3 dark:border-slate-800">
                 <div className="flex flex-wrap items-center gap-2">
-                    <input className={`${input} max-w-36`} value={f.key} placeholder="key"
+                    <TextInput className="max-w-36" value={f.key} placeholder="key"
                         onChange={(e) => update(i, { key: e.target.value })} />
-                    <input className={`${input} max-w-36`} value={f.label} placeholder="标签"
+                    <TextInput className="max-w-36" value={f.label} placeholder="标签"
                         onChange={(e) => update(i, { label: e.target.value })} />
-                    <select className={`${input} max-w-36`} value={f.type} onChange={(e) => update(i, { type: e.target.value })}>
-                        {FIELD_TYPES.map((t) => <option key={t}>{t}</option>)}
-                    </select>
-                    <label className="flex items-center gap-1 text-sm"><input type="checkbox" checked={!!f.required}
-                        onChange={(e) => update(i, { required: e.target.checked })} />必填</label>
-                    <label className="flex items-center gap-1 text-sm"><input type="checkbox" checked={f.aiWritable !== false}
-                        onChange={(e) => update(i, { aiWritable: e.target.checked })} />AI 可写</label>
-                    <label className="flex items-center gap-1 text-sm"><input type="checkbox" checked={!!f.unique}
-                        onChange={(e) => update(i, { unique: e.target.checked })} />唯一</label>
+                    <SelectBox ariaLabel="字段类型" className="max-w-36" value={f.type}
+                        onChange={(v: string) => update(i, { type: v })}
+                        options={FIELD_TYPES.map((t) => ({ value: t, label: t }))} />
+                    <label className="flex items-center gap-1 text-sm"><Check ariaLabel="必填" checked={!!f.required} onChange={(checked: boolean) => update(i, { required: checked })} />必填</label>
+                    <label className="flex items-center gap-1 text-sm"><Check ariaLabel="AI 可写" checked={f.aiWritable !== false} onChange={(checked: boolean) => update(i, { aiWritable: checked })} />AI 可写</label>
+                    <label className="flex items-center gap-1 text-sm"><Check ariaLabel="唯一" checked={!!f.unique} onChange={(checked: boolean) => update(i, { unique: checked })} />唯一</label>
                     <span className="ml-auto flex gap-1">
-                        <button className={btn} onClick={() => move(i, -1)}>↑</button>
-                        <button className={btn} onClick={() => move(i, 1)}>↓</button>
-                        <button className={danger} onClick={() => setFields(fields.filter((_: Json, j: number) => j !== i))}>删</button>
+                        <Btn onClick={() => move(i, -1)}>↑</Btn>
+                        <Btn onClick={() => move(i, 1)}>↓</Btn>
+                        <Btn variant="danger" onClick={() => setFields(fields.filter((_: Json, j: number) => j !== i))}>删</Btn>
                     </span>
                 </div>
-                <input className={`${input} mt-2`} value={f.instruction || ''} placeholder="AI instruction（给 agent 的填写指引）"
+                <TextInput className="mt-2" value={f.instruction || ''} placeholder="AI instruction（给 agent 的填写指引）"
                     onChange={(e) => update(i, { instruction: e.target.value })} />
-                {f.type === 'select' && <input className={`${input} mt-2`}
+                {f.type === 'select' && <TextInput className="mt-2"
                     value={(f.constraints?.options || []).map((o: Json) => o.value).join(',')}
                     placeholder="选项（逗号分隔）"
                     onChange={(e) => update(i, { constraints: { ...f.constraints,
                         options: e.target.value.split(',').filter(Boolean).map((v: string) => ({ value: v.trim(), label: v.trim(), instruction: '' })) } })} />}
-                {f.type === 'object' && <input className={`${input} mt-2`}
+                {f.type === 'object' && <TextInput className="mt-2"
                     value={f.constraints?.componentRef || ''} placeholder="组件 slug（如 seo）"
                     onChange={(e) => update(i, { constraints: { ...f.constraints, componentRef: e.target.value } })} />}
-                {f.type === 'reference' && <input className={`${input} mt-2`}
+                {f.type === 'reference' && <TextInput className="mt-2"
                     value={(f.constraints?.targets || []).join(',')} placeholder="引用目标类型（逗号分隔）"
                     onChange={(e) => update(i, { constraints: { ...f.constraints,
                         targets: e.target.value.split(',').map((s: string) => s.trim()).filter(Boolean) } })} />}
             </div>
         ))}
-        <button className={btn} onClick={() => setFields([...fields,
+        <Btn onClick={() => setFields([...fields,
             { key: `field_${fields.length + 1}`, label: '新字段', type: 'string', required: false,
-              instruction: '', aiWritable: true, constraints: {} }])}>+ 添加字段</button>
+              instruction: '', aiWritable: true, constraints: {} }])}>+ 添加字段</Btn>
     </div>;
 }
 
@@ -713,69 +711,70 @@ function SchemaStudio({ schema, reload, notify }: Json) {
     return <div className="space-y-4">
         <div className="flex items-center justify-between">
             <h1 className="text-2xl font-bold">Schema Studio</h1>
-            <button className={primary} onClick={() => setEditing(isComponent
+            <Btn variant="primary" onClick={() => setEditing(isComponent
                 ? { _new: true, slug: '', label: '', instruction: '', fields: [] }
                 : { _new: true, slug: '', singularName: '', pluralName: '', kind: 'collection',
                     instruction: '', displayField: 'title', slugSourceField: 'title', urlTemplate: '',
                     capabilities: { draft: true, publish: true, schedule: true, delete: true, localize: true },
                     fields: [{ key: 'title', label: '标题', type: 'string', required: true, instruction: '', aiWritable: true, constraints: {} }] })}>
-                + 新建{isComponent ? '组件' : '模型'}</button>
+                + 新建{isComponent ? '组件' : '模型'}</Btn>
         </div>
         <div className="flex gap-2">
-            <button className={tab === 'models' ? primary : btn} onClick={() => { setTab('models'); setEditing(null); }}>内容模型</button>
-            <button className={tab === 'components' ? primary : btn} onClick={() => { setTab('components'); setEditing(null); }}>块组件</button>
+            <TabsBar ariaLabel="Schema 类型" value={tab}
+                onChange={(v: string) => { setTab(v as 'models' | 'components'); setEditing(null); }}
+                items={[{ value: 'models', label: '内容模型' }, { value: 'components', label: '块组件' }]} />
             {schema?.instructionCoverage && <span className="self-center text-sm text-slate-500">
                 instruction 覆盖率 {Math.round(schema.instructionCoverage.ratio * 100)}%</span>}
         </div>
         <div className="grid gap-4 lg:grid-cols-[280px_1fr]">
             <div className={`${card} h-fit space-y-1`}>
-                {items.map((it: Json) => <button key={it.slug} onClick={() => setEditing({ ...it })}
+                {items.map((it: Json) => <Btn variant="ghost" key={it.slug} onClick={() => setEditing({ ...it })}
                     className={`block w-full rounded-lg px-3 py-2 text-left text-sm hover:bg-slate-100 dark:hover:bg-slate-800 ${editing?.slug === it.slug ? 'bg-slate-100 dark:bg-slate-800' : ''}`}>
                     {it.pluralName || it.label} <span className="text-xs text-slate-400">{it.slug} · {it.kind || 'component'}</span>
-                </button>)}
+                </Btn>)}
             </div>
             {editing ? <div className={`${card} space-y-4`}>
                 <div className="grid gap-3 md:grid-cols-3">
                     <div><label className={label}>Slug</label>
-                        <input className={input} value={editing.slug} disabled={!editing._new}
+                        <TextInput  value={editing.slug} disabled={!editing._new}
                             onChange={(e) => setEditing({ ...editing, slug: e.target.value })} /></div>
                     {isComponent
                         ? <div><label className={label}>标签</label>
-                            <input className={input} value={editing.label}
+                            <TextInput  value={editing.label}
                                 onChange={(e) => setEditing({ ...editing, label: e.target.value })} /></div>
                         : <>
                             <div><label className={label}>单数名</label>
-                                <input className={input} value={editing.singularName}
+                                <TextInput  value={editing.singularName}
                                     onChange={(e) => setEditing({ ...editing, singularName: e.target.value })} /></div>
                             <div><label className={label}>复数名</label>
-                                <input className={input} value={editing.pluralName}
+                                <TextInput  value={editing.pluralName}
                                     onChange={(e) => setEditing({ ...editing, pluralName: e.target.value })} /></div>
                             <div><label className={label}>类型</label>
-                                <select className={input} value={editing.kind}
-                                    onChange={(e) => setEditing({ ...editing, kind: e.target.value })}>
-                                    <option value="collection">collection 集合</option>
-                                    <option value="singleton">singleton 单例</option></select></div>
+                                <SelectBox ariaLabel="模型类型" value={editing.kind}
+                                    onChange={(v: string) => setEditing({ ...editing, kind: v })}
+                                    options={[{ value: 'collection', label: 'collection 集合' },
+                                              { value: 'singleton', label: 'singleton 单例' }]} /></div>
                             <div><label className={label}>URL 模板</label>
-                                <input className={input} value={editing.urlTemplate || ''} placeholder="/blog/{slug}"
+                                <TextInput  value={editing.urlTemplate || ''} placeholder="/blog/{slug}"
                                     onChange={(e) => setEditing({ ...editing, urlTemplate: e.target.value })} /></div>
                             <div><label className={label}>显示字段</label>
-                                <input className={input} value={editing.displayField || ''}
+                                <TextInput  value={editing.displayField || ''}
                                     onChange={(e) => setEditing({ ...editing, displayField: e.target.value })} /></div>
                         </>}
                 </div>
                 <div><label className={label}>Instruction（给 AI 的模型说明）</label>
-                    <textarea className={input} rows={2} value={editing.instruction || ''}
+                    <TextArea rows={2} value={editing.instruction || ''}
                         onChange={(e) => setEditing({ ...editing, instruction: e.target.value })} /></div>
                 <div><label className={label}>字段</label>
                     <FieldsBuilder fields={editing.fields || []}
                         setFields={(fields: Json) => setEditing({ ...editing, fields })} /></div>
                 <div className="flex gap-2">
-                    <button className={primary} onClick={save}>保存模型</button>
-                    {!editing._new && <button className={danger} onClick={async () => {
+                    <Btn variant="primary" onClick={save}>保存模型</Btn>
+                    {!editing._new && <Btn variant="danger" onClick={async () => {
                         if (!confirm('删除该模型？条目不会自动删除')) return;
                         await api(`${apiBase}/${isComponent ? 'components' : 'post-types'}/${editing.slug}`, { method: 'DELETE' });
                         setEditing(null); reload(); notify('已删除');
-                    }}>删除</button>}
+                    }}>删除</Btn>}
                 </div>
             </div> : <div className={`${card} text-slate-400`}>左侧选择模型编辑，或新建。</div>}
         </div>
@@ -802,45 +801,47 @@ function Team({ notify }: Json) {
                 <tbody>{users.map((u) => <tr key={u.id} className="border-b last:border-0 dark:border-slate-800">
                     <td className="p-3"><div className="font-medium">{u.displayName || u.email}</div>
                         <div className="text-xs text-slate-500">{u.email}</div></td>
-                    <td className="p-3"><select className={input} value={u.role} onChange={async (e) => {
-                        await api(`/admin-api/v1/users/${u.id}/role`, { method: 'PATCH', body: { role: e.target.value } });
-                        notify('角色已更新'); load();
-                    }}>{['owner', 'admin', 'editor', 'writer', 'viewer'].map((r) => <option key={r}>{r}</option>)}</select></td>
+                    <td className="p-3"><SelectBox ariaLabel="用户角色" value={u.role}
+                        onChange={async (v: string) => {
+                            await api(`/admin-api/v1/users/${u.id}/role`, { method: 'PATCH', body: { role: v } });
+                            notify('角色已更新'); load();
+                        }}
+                        options={['owner', 'admin', 'editor', 'writer', 'viewer'].map((r) => ({ value: r, label: r }))} /></td>
                     <td className="p-3">{u.status}</td>
                     <td className="p-3 text-slate-500">{fmtTime(u.createdAt)}</td>
                     <td className="p-3"><div className="flex gap-1">
-                        <button className={btn} onClick={async () => {
+                        <Btn onClick={async () => {
                             await api(`/admin-api/v1/users/${u.id}/revoke-sessions`, { method: 'POST', body: {} });
                             notify('已登出全部设备');
-                        }}>登出全部</button>
-                        <button className={btn} onClick={async () => {
+                        }}>登出全部</Btn>
+                        <Btn onClick={async () => {
                             const r = await api(`/admin-api/v1/users/${u.id}/send-password-reset`, { method: 'POST', body: {} });
                             prompt('密码重置 token（本地模式）', r.devResetToken);
-                        }}>重置密码</button>
+                        }}>重置密码</Btn>
                     </div></td>
                 </tr>)}</tbody></table>
         </div>
         <div className={card}>
             <h2 className="mb-3 font-semibold">邀请成员</h2>
             <div className="flex flex-wrap gap-2">
-                <input className={`${input} max-w-64`} placeholder="邮箱" value={email} onChange={(e) => setEmail(e.target.value)} />
-                <select className={`${input} max-w-36`} value={role} onChange={(e) => setRole(e.target.value)}>
-                    {['admin', 'editor', 'writer', 'viewer'].map((r) => <option key={r}>{r}</option>)}
-                </select>
-                <button className={primary} onClick={async () => {
+                <TextInput className="max-w-64" placeholder="邮箱" value={email} onChange={(e) => setEmail(e.target.value)} />
+                <SelectBox ariaLabel="邀请角色" className="max-w-36" value={role}
+                    onChange={(v: string) => setRole(v)}
+                    options={['admin', 'editor', 'writer', 'viewer'].map((r) => ({ value: r, label: r }))} />
+                <Btn variant="primary" onClick={async () => {
                     try {
                         const r = await api('/admin-api/v1/invitations', { method: 'POST', body: { email, role } });
                         prompt('邀请链接（发给对方）', `${location.origin}${r.acceptUrl}`);
                         setEmail(''); load();
                     } catch (e: Json) { notify(e.message); }
-                }}>生成邀请</button>
+                }}>生成邀请</Btn>
             </div>
             <ul className="mt-3 space-y-1 text-sm">
                 {invites.map((i: Json) => <li key={i.id} className="flex justify-between">
                     <span>{i.email} · {i.role} · {i.acceptedAt ? '已接受' : `过期 ${fmtTime(i.expiresAt)}`}</span>
-                    {!i.acceptedAt && <button className={btn} onClick={async () => {
+                    {!i.acceptedAt && <Btn onClick={async () => {
                         await api(`/admin-api/v1/invitations/${i.id}`, { method: 'DELETE' }); load();
-                    }}>撤销</button>}
+                    }}>撤销</Btn>}
                 </li>)}
             </ul>
         </div>
@@ -864,43 +865,45 @@ function ApiKeys({ notify, agentMode }: Json) {
             <div className="flex items-center justify-between">
                 <div><div className="font-semibold">Agent 写入熔断</div>
                     <div className="text-sm text-slate-500">暂停后所有 agent/API key 写操作被拒绝（423）</div></div>
-                <button className={site.agentWritesPaused ? primary : danger} onClick={async () => {
+                <Btn variant={site.agentWritesPaused  ? 'primary' : 'danger'} onClick={async () => {
                     await api(`${apiBase}/agent-writes/${site.agentWritesPaused ? 'resume' : 'pause'}`,
                         { method: 'POST', body: {} });
                     notify(site.agentWritesPaused ? '已恢复 agent 写入' : '已暂停 agent 写入'); load();
-                }}>{site.agentWritesPaused ? '恢复写入' : '暂停写入'}</button>
+                }}>{site.agentWritesPaused ? '恢复写入' : '暂停写入'}</Btn>
             </div>
             <div className="mt-3 space-y-1 text-sm text-slate-500">
                 <div>发现清单：<a className="text-indigo-600" href="/.well-known/agent-cms.json" target="_blank">/.well-known/agent-cms.json</a></div>
                 <div>Agent 提示词：<a className="text-indigo-600" href="/agent/v1/prompt" target="_blank">/agent/v1/prompt</a>（需 API key）</div>
                 <div>MCP 端点：POST /mcp（Bearer API key）</div>
             </div>
-            <button className={`${btn} mt-3`} onClick={async () => {
+            <Btn className="mt-3" onClick={async () => {
                 const r = await fetch('/mcp', { method: 'POST',
                     headers: { 'content-type': 'application/json', authorization: 'Bearer demo-read' },
                     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) });
                 const j = await r.json();
                 setMcpResult((j.result?.tools || []).map((t: Json) => t.name).join(', '));
-            }}>在线测试 MCP tools/list</button>
+            }}>在线测试 MCP tools/list</Btn>
             {mcpResult && <div className="mt-2 break-all rounded bg-slate-50 p-2 text-xs dark:bg-slate-800">{mcpResult}</div>}
         </div>}
         <div className={card}>
             <h2 className="mb-3 font-semibold">新建 Key</h2>
             <div className="flex flex-wrap gap-2">
-                <input className={`${input} max-w-56`} placeholder="名称" value={name} onChange={(e) => setName(e.target.value)} />
-                <select className={`${input} max-w-52`} value={preset} onChange={(e) => setPreset(e.target.value)}>
-                    <option value="public_read">public_read（只读投递）</option>
-                    <option value="agent_drafter">agent_drafter（写草稿）</option>
-                    <option value="agent_publisher">agent_publisher（可发布）</option>
-                    <option value="schema_admin">schema_admin（全权限）</option>
-                </select>
-                <button className={primary} onClick={async () => {
+                <TextInput className="max-w-56" placeholder="名称" value={name} onChange={(e) => setName(e.target.value)} />
+                <SelectBox ariaLabel="API Key 预设" className="max-w-52" value={preset}
+                    onChange={(v: string) => setPreset(v)}
+                    options={[
+                        { value: 'public_read', label: 'public_read（只读投递）' },
+                        { value: 'agent_drafter', label: 'agent_drafter（写草稿）' },
+                        { value: 'agent_publisher', label: 'agent_publisher（可发布）' },
+                        { value: 'schema_admin', label: 'schema_admin（全权限）' },
+                    ]} />
+                <Btn variant="primary" onClick={async () => {
                     try {
                         const r = await api(`${apiBase}/api-keys`, { method: 'POST', body: { name: name || preset, preset } });
                         prompt('API Key（仅显示一次，请保存）', r.secret);
                         setName(''); load();
                     } catch (e: Json) { notify(e.message); }
-                }}>创建</button>
+                }}>创建</Btn>
             </div>
         </div>
         <div className={`${card} overflow-auto p-0`}>
@@ -913,9 +916,9 @@ function ApiKeys({ notify, agentMode }: Json) {
                     <td className="p-3 text-xs text-slate-500">{(k.scopes || []).join(', ')}</td>
                     <td className="p-3 text-slate-500">{fmtTime(k.lastUsedAt)}</td>
                     <td className="p-3">{k.revokedAt ? '已撤销' : '有效'}</td>
-                    <td className="p-3">{!k.revokedAt && <button className={danger} onClick={async () => {
+                    <td className="p-3">{!k.revokedAt && <Btn variant="danger" onClick={async () => {
                         await api(`${apiBase}/api-keys/${k.id}`, { method: 'DELETE' }); load(); notify('已撤销');
-                    }}>撤销</button>}</td>
+                    }}>撤销</Btn>}</td>
                 </tr>)}
                 {!keys.length && <tr><td colSpan={7} className="p-6 text-center text-slate-400">暂无 Key</td></tr>}
                 </tbody></table>
@@ -941,8 +944,8 @@ function Visibility({ notify }: Json) {
         const value = path.split('.').reduce((o: Json, k: string) => o?.[k], vis);
         return <div><label className={label}>{labelText}</label>
             {type === 'checkbox'
-                ? <input type="checkbox" checked={!!value} onChange={(e) => set(path, e.target.checked)} />
-                : <input className={input} value={value ?? ''} onChange={(e) => set(path, e.target.value)} />}</div>;
+                ? <Check checked={!!value} onChange={(checked: boolean) => set(path, checked)} />
+                : <TextInput  value={value ?? ''} onChange={(e) => set(path, e.target.value)} />}</div>;
     };
     return <div className="space-y-4">
         <h1 className="text-2xl font-bold">Visibility（SEO / AEO）</h1>
@@ -953,12 +956,13 @@ function Visibility({ notify }: Json) {
             {field('默认 OG 图', 'defaultOgImage')}
             {field('Twitter 账号', 'twitterHandle')}
             <div><label className={label}>AI 爬虫策略</label>
-                <select className={input} value={vis.robots?.crawlerPolicy}
-                    onChange={(e) => set('robots.crawlerPolicy', e.target.value)}>
-                    <option value="allow_all">allow_all 全部允许</option>
-                    <option value="search_only">search_only 仅搜索类</option>
-                    <option value="block_all">block_all 全部屏蔽</option>
-                </select></div>
+                <SelectBox ariaLabel="AI 爬虫策略" value={vis.robots?.crawlerPolicy}
+                    onChange={(v: string) => set('robots.crawlerPolicy', v)}
+                    options={[
+                        { value: 'allow_all', label: 'allow_all 全部允许' },
+                        { value: 'search_only', label: 'search_only 仅搜索类' },
+                        { value: 'block_all', label: 'block_all 全部屏蔽' },
+                    ]} /></div>
             {field('Sitemap 启用', 'sitemap.enabled', 'checkbox')}
             {field('Sitemap 更新频率', 'sitemap.defaultChangeFreq')}
             {field('RSS 启用', 'rss.enabled', 'checkbox')}
@@ -968,17 +972,17 @@ function Visibility({ notify }: Json) {
             {field('实体类型', 'entity.type')}
             {field('实体名称', 'entity.name')}
         </div>
-        <button className={primary} onClick={async () => {
+        <Btn variant="primary" onClick={async () => {
             try { setVis(await api(`${apiBase}/visibility`, { method: 'PATCH', body: vis })); notify('已保存'); }
             catch (e: Json) { notify(e.message); }
-        }}>保存</button>
+        }}>保存</Btn>
         <div className={card}>
             <div className="mb-3 flex gap-2">
                 {['robots.txt', 'sitemap.xml', 'rss.xml', 'llms.txt', 'llms-full.txt'].map((a) =>
-                    <button key={a} className={artifact === a ? primary : btn} onClick={async () => {
+                    <Btn variant="ghost" key={a} className={artifact === a ? primary : btn} onClick={async () => {
                         setArtifact(a);
                         setPreview(await api(`${apiBase}/visibility/preview/${a}`));
-                    }}>{a}</button>)}
+                    }}>{a}</Btn>)}
             </div>
             <pre className="max-h-96 overflow-auto rounded bg-slate-50 p-3 text-xs dark:bg-slate-800">{preview || '点击上方产物预览'}</pre>
         </div>
@@ -1001,27 +1005,26 @@ function Operations({ notify }: Json) {
     useEffect(() => { load().catch((e) => notify(e.message)); }, [load]);
     return <div className="space-y-4">
         <h1 className="text-2xl font-bold">运维</h1>
-        <div className="flex gap-2">
-            {[['webhooks', 'Webhooks'], ['redirects', '重定向'], ['audit', '审计日志']].map(([v, t]) =>
-                <button key={v} className={tab === v ? primary : btn} onClick={() => setTab(v)}>{t}</button>)}
-        </div>
+        <TabsBar ariaLabel="运维分区" value={tab} onChange={setTab}
+            items={[['webhooks', 'Webhooks'], ['redirects', '重定向'], ['audit', '审计日志']]
+                .map(([v, t]) => ({ value: v, label: t }))} />
         {tab === 'webhooks' && <>
             <div className={card}>
                 <h2 className="mb-3 font-semibold">新建 Webhook</h2>
                 <div className="flex flex-wrap gap-2">
-                    <input className={`${input} max-w-44`} placeholder="名称" value={form.name}
+                    <TextInput className="max-w-44" placeholder="名称" value={form.name}
                         onChange={(e) => setForm({ ...form, name: e.target.value })} />
-                    <input className={`${input} max-w-80`} placeholder="https://… 回调 URL" value={form.url}
+                    <TextInput className="max-w-80" placeholder="https://… 回调 URL" value={form.url}
                         onChange={(e) => setForm({ ...form, url: e.target.value })} />
-                    <input className={`${input} max-w-72`} placeholder="事件（逗号分隔，* 为全部）" value={form.events}
+                    <TextInput className="max-w-72" placeholder="事件（逗号分隔，* 为全部）" value={form.events}
                         onChange={(e) => setForm({ ...form, events: e.target.value })} />
-                    <button className={primary} onClick={async () => {
+                    <Btn variant="primary" onClick={async () => {
                         const r = await api(`${apiBase}/webhooks`, { method: 'POST', body: {
                             name: form.name, url: form.url,
                             events: form.events.split(',').map((s: string) => s.trim()).filter(Boolean) } });
                         prompt('Signing secret（仅显示一次）', r.secret);
                         load();
-                    }}>创建</button>
+                    }}>创建</Btn>
                 </div>
             </div>
             {hooks.map((h) => <div key={h.id} className={card}>
@@ -1030,15 +1033,15 @@ function Operations({ notify }: Json) {
                         <span className="ml-2 text-sm text-slate-500">{h.url}</span>
                         <div className="text-xs text-slate-400">{(h.events || []).join(', ')}</div></div>
                     <div className="flex gap-1">
-                        <button className={btn} onClick={async () => {
+                        <Btn onClick={async () => {
                             const r = await api(`${apiBase}/webhooks/${h.id}/test`, { method: 'POST', body: {} });
                             notify(`测试投递：${r.status} ${r.detail}`); load();
-                        }}>测试</button>
-                        <button className={btn} onClick={async () =>
-                            setDeliveries((await api(`${apiBase}/webhooks/${h.id}/deliveries`)).items || [])}>投递记录</button>
-                        <button className={danger} onClick={async () => {
+                        }}>测试</Btn>
+                        <Btn onClick={async () =>
+                            setDeliveries((await api(`${apiBase}/webhooks/${h.id}/deliveries`)).items || [])}>投递记录</Btn>
+                        <Btn variant="danger" onClick={async () => {
                             await api(`${apiBase}/webhooks/${h.id}`, { method: 'DELETE' }); load();
-                        }}>删除</button>
+                        }}>删除</Btn>
                     </div>
                 </div>
             </div>)}
@@ -1051,16 +1054,16 @@ function Operations({ notify }: Json) {
         {tab === 'redirects' && <>
             <div className={card}>
                 <div className="flex flex-wrap gap-2">
-                    <input className={`${input} max-w-56`} placeholder="from /old" value={redir.fromPath}
+                    <TextInput className="max-w-56" placeholder="from /old" value={redir.fromPath}
                         onChange={(e) => setRedir({ ...redir, fromPath: e.target.value })} />
-                    <input className={`${input} max-w-56`} placeholder="to /new" value={redir.toPath}
+                    <TextInput className="max-w-56" placeholder="to /new" value={redir.toPath}
                         onChange={(e) => setRedir({ ...redir, toPath: e.target.value })} />
-                    <select className={`${input} max-w-28`} value={redir.statusCode}
-                        onChange={(e) => setRedir({ ...redir, statusCode: Number(e.target.value) })}>
-                        <option>301</option><option>302</option><option>308</option></select>
-                    <button className={primary} onClick={async () => {
+                    <SelectBox ariaLabel="重定向状态码" className="max-w-28" value={redir.statusCode}
+                        onChange={(v: string) => setRedir({ ...redir, statusCode: Number(v) })}
+                        options={[301, 302, 308].map((c) => ({ value: c, label: String(c) }))} />
+                    <Btn variant="primary" onClick={async () => {
                         await api(`${apiBase}/redirects`, { method: 'POST', body: redir }); load(); notify('已添加');
-                    }}>添加</button>
+                    }}>添加</Btn>
                 </div>
             </div>
             <div className={`${card} overflow-auto p-0`}><table className="w-full text-sm">
@@ -1070,9 +1073,9 @@ function Operations({ notify }: Json) {
                     <td className="p-3 font-mono text-xs">{r.fromPath}</td>
                     <td className="p-3 font-mono text-xs">{r.toPath}</td>
                     <td className="p-3">{r.statusCode}</td>
-                    <td className="p-3"><button className={danger} onClick={async () => {
+                    <td className="p-3"><Btn variant="danger" onClick={async () => {
                         await api(`${apiBase}/redirects/${r.id}`, { method: 'DELETE' }); load();
-                    }}>删除</button></td></tr>)}</tbody></table></div>
+                    }}>删除</Btn></td></tr>)}</tbody></table></div>
         </>}
         {tab === 'audit' && <div className={`${card} overflow-auto p-0`}>
             <div className="flex justify-between p-3"><span className="font-semibold">审计日志</span>
@@ -1103,52 +1106,55 @@ function Settings({ notify, reloadSchema }: Json) {
         <div className={`${card} grid gap-4 md:grid-cols-2`}>
             {[['name', '站点名'], ['baseUrl', 'Base URL'], ['timezone', '时区'], ['defaultLocale', '默认语言']]
                 .map(([k, t]) => <div key={k}><label className={label}>{t}</label>
-                    <input className={input} value={site[k] || ''} onChange={(e) => setSite({ ...site, [k]: e.target.value })} /></div>)}
+                    <TextInput  value={site[k] || ''} onChange={(e) => setSite({ ...site, [k]: e.target.value })} /></div>)}
             <div className="md:col-span-2"><label className={label}>站点 Instruction（给 AI）</label>
-                <textarea className={input} rows={2} value={site.instruction || ''}
+                <TextArea rows={2} value={site.instruction || ''}
                     onChange={(e) => setSite({ ...site, instruction: e.target.value })} /></div>
         </div>
-        <button className={primary} onClick={async () => {
+        <Btn variant="primary" onClick={async () => {
             setSite(await api(apiBase, { method: 'PATCH', body: site })); notify('已保存');
-        }}>保存站点</button>
+        }}>保存站点</Btn>
         {org && <div className={card}>
             <h2 className="mb-3 font-semibold">组织</h2>
             <div className="grid gap-4 md:grid-cols-2">
                 <div><label className={label}>组织名</label>
-                    <input className={input} value={org.name || ''} onChange={(e) => setOrg({ ...org, name: e.target.value })} /></div>
+                    <TextInput  value={org.name || ''} onChange={(e) => setOrg({ ...org, name: e.target.value })} /></div>
                 <div><label className={label}>MFA 策略</label>
-                    <select className={input} value={org.mfaPolicy} onChange={(e) => setOrg({ ...org, mfaPolicy: e.target.value })}>
-                        <option value="optional">optional</option>
-                        <option value="required_for_publishers_and_admins">发布者与管理员必填</option>
-                        <option value="required_for_all">全员必填</option></select></div>
+                    <SelectBox ariaLabel="MFA 策略" value={org.mfaPolicy}
+                        onChange={(v: string) => setOrg({ ...org, mfaPolicy: v })}
+                        options={[
+                            { value: 'optional', label: 'optional' },
+                            { value: 'required_for_publishers_and_admins', label: '发布者与管理员必填' },
+                            { value: 'required_for_all', label: '全员必填' },
+                        ]} /></div>
             </div>
-            <button className={`${primary} mt-3`} onClick={async () => {
+            <Btn variant="primary" className="mt-3" onClick={async () => {
                 setOrg(await api('/admin-api/v1/organization', { method: 'PATCH', body: org })); notify('已保存');
-            }}>保存组织</button>
+            }}>保存组织</Btn>
         </div>}
         <div className={card}>
             <h2 className="mb-3 font-semibold">可移植性（导入 / 导出 / Codegen）</h2>
             <div className="flex flex-wrap gap-2">
                 <a className={btn} href={`${apiBase}/export`} target="_blank">导出站点 NDJSON</a>
-                <button className={btn} onClick={async () => setCodegen(await api(`${apiBase}/codegen`))}>生成 TS 类型</button>
-                <button className={btn} onClick={async () => {
+                <Btn onClick={async () => setCodegen(await api(`${apiBase}/codegen`))}>生成 TS 类型</Btn>
+                <Btn onClick={async () => {
                     const schema = await api(`${apiBase}/schema`);
                     prompt('Schema JSON（schema pull）', JSON.stringify(
                         { components: schema.components, postTypes: schema.postTypes }).slice(0, 500) + '…');
-                }}>Schema Pull</button>
+                }}>Schema Pull</Btn>
             </div>
             {codegen && <pre className="mt-3 max-h-64 overflow-auto rounded bg-slate-50 p-3 text-xs dark:bg-slate-800">{codegen}</pre>}
-            <textarea className={`${input} mt-3 font-mono`} rows={5} placeholder="粘贴 NDJSON 导入…"
+            <TextArea className="mt-3 font-mono" rows={5} placeholder="粘贴 NDJSON 导入…"
                 value={importText} onChange={(e) => setImportText(e.target.value)} />
             <div className="mt-2 flex gap-2">
-                <button className={btn} onClick={async () => {
+                <Btn onClick={async () => {
                     const r = await api(`${apiBase}/import`, { method: 'POST', body: { ndjson: importText, dryRun: true } });
                     notify(`预检：${JSON.stringify(r.counts)}`);
-                }}>Dry-run 预检</button>
-                <button className={primary} onClick={async () => {
+                }}>Dry-run 预检</Btn>
+                <Btn variant="primary" onClick={async () => {
                     const r = await api(`${apiBase}/import`, { method: 'POST', body: { ndjson: importText } });
                     notify(`导入完成：${JSON.stringify(r.counts)}`); reloadSchema();
-                }}>导入</button>
+                }}>导入</Btn>
             </div>
         </div>
         {runtime && <div className={card}>
@@ -1167,30 +1173,30 @@ function Account({ user, notify }: Json) {
         <div className={`${card} grid gap-4 md:grid-cols-2`}>
             {[['displayName', '显示名'], ['title', '头衔'], ['timezone', '时区'], ['locale', '语言']]
                 .map(([k, t]) => <div key={k}><label className={label}>{t}</label>
-                    <input className={input} value={profile[k] || ''}
+                    <TextInput  value={profile[k] || ''}
                         onChange={(e) => setProfile({ ...profile, [k]: e.target.value })} /></div>)}
             <div className="md:col-span-2"><label className={label}>简介</label>
-                <textarea className={input} rows={2} value={profile.bio || ''}
+                <TextArea rows={2} value={profile.bio || ''}
                     onChange={(e) => setProfile({ ...profile, bio: e.target.value })} /></div>
         </div>
-        <button className={primary} onClick={async () => {
+        <Btn variant="primary" onClick={async () => {
             await api(`/admin-api/v1/users/${user.id}/profile`, { method: 'PATCH', body: profile });
             notify('资料已保存');
-        }}>保存资料</button>
+        }}>保存资料</Btn>
         <div className={card}>
             <h2 className="mb-3 font-semibold">修改密码</h2>
             <div className="flex flex-wrap gap-2">
-                <input type="password" className={`${input} max-w-56`} placeholder="当前密码" value={pw.current}
+                <TextInput type="password" className="max-w-56" placeholder="当前密码" value={pw.current}
                     onChange={(e) => setPw({ ...pw, current: e.target.value })} />
-                <input type="password" className={`${input} max-w-56`} placeholder="新密码（≥8 位）" value={pw.next}
+                <TextInput type="password" className="max-w-56" placeholder="新密码（≥8 位）" value={pw.next}
                     onChange={(e) => setPw({ ...pw, next: e.target.value })} />
-                <button className={primary} onClick={async () => {
+                <Btn variant="primary" onClick={async () => {
                     try {
                         await api('/admin-api/v1/auth/change-password', { method: 'POST',
                             body: { currentPassword: pw.current, newPassword: pw.next } });
                         notify('密码已修改'); setPw({ current: '', next: '' });
                     } catch (e: Json) { notify(e.message); }
-                }}>修改</button>
+                }}>修改</Btn>
             </div>
             <p className="mt-3 text-sm text-slate-500">两步验证 / Passkey / OIDC：后置（见 docs/OVERT-MAPPING.md）。</p>
         </div>
@@ -1227,15 +1233,15 @@ function Plugins({ composition, role, notify, refreshComposition }: Json) {
                         <td className="p-3 text-xs text-slate-500">{(p.permissions || []).join(', ')}</td>
                         <td className="p-3">{p.kind === 'sandbox' && (
                             p.state === 'Active'
-                                ? <button className={btn} onClick={() => toggle(p.id, 'disable')}>禁用</button>
-                                : <button className={primary} onClick={() => toggle(p.id, 'enable')}>启用</button>)}</td>
+                                ? <Btn onClick={() => toggle(p.id, 'disable')}>禁用</Btn>
+                                : <Btn variant="primary" onClick={() => toggle(p.id, 'enable')}>启用</Btn>)}</td>
                     </tr>))}</tbody></table>
         </div>
         <div className={card}>
             <h2 className="mb-3 font-semibold">插件页面（Schema UI）</h2>
             <div className="flex flex-wrap gap-2">
                 {(composition?.pages || []).map((key: string) =>
-                    <button key={key} className={pageKey === key ? primary : btn} onClick={() => openPage(key)}>{key}</button>)}
+                    <Btn variant="ghost" key={key} className={pageKey === key ? primary : btn} onClick={() => openPage(key)}>{key}</Btn>)}
             </div>
             {pageSchema && <div className="mt-4"><SchemaPage schema={pageSchema} role={role} notify={notify} /></div>}
         </div>
@@ -1246,6 +1252,122 @@ function Plugins({ composition, role, notify, refreshComposition }: Json) {
                     <span key={t.name} className={badge} title={`${t.owner} · ${t.cap}`}>{t.name}</span>)}
             </div>
         </div>
+    </div>;
+}
+
+function AiPluginGen({ notify }: Json) {
+    const [promptText, setPromptText] = useState('做一个库存预警插件，低库存产品在后台提醒');
+    const [plugins, setPlugins] = useState<Json[]>([]);
+    const [detail, setDetail] = useState<Json>(null);
+    const [approved, setApproved] = useState<Record<string, boolean>>({});
+    const [refineText, setRefineText] = useState('');
+    const load = useCallback(async () => {
+        try { setPlugins((await api('/admin-api/v1/ai/plugins')).items || []); }
+        catch (e: Json) { notify(e.message); }
+    }, []);
+    useEffect(() => { load(); }, [load]);
+    const show = async (id: string) => {
+        try {
+            const d = await api(`/admin-api/v1/ai/plugins/${id}`);
+            setDetail(d);
+            const init: Record<string, boolean> = {};
+            (d.plugin.permissions || []).forEach((c: string) => { init[c] = true; });
+            setApproved(init);
+        } catch (e: Json) { notify(e.message); }
+    };
+    return <div className={card}>
+        <h2 className="mb-2 font-semibold">AI 生成插件</h2>
+        <p className="mb-3 text-sm text-slate-500">
+            聊天描述需求 → 生成 manifest + 代码 → 静态检查 → Lumen 沙箱试运行 → 你审批权限后热安装。
+            生成插件与第三方插件同一套沙箱规则，重启后自动恢复已安装的。</p>
+        <div className="flex gap-2">
+            <TextInput  value={promptText} onChange={(e) => setPromptText(e.target.value)} />
+            <Btn variant="primary" onClick={async () => {
+                try {
+                    notify('生成中（生成 + 静态检查 + 沙箱试运行）…');
+                    const r = await api('/admin-api/v1/ai/plugins/generate',
+                        { method: 'POST', body: { prompt: promptText } });
+                    notify(`已生成 ${r.plugin.name}（${r.plugin.source === 'llm' ? 'LLM' : '模拟'}），试运行${r.plugin.trial?.ok ? '通过' : '未通过'}`);
+                    await load(); show(r.plugin.id);
+                } catch (e: Json) { notify(e.message); }
+            }}>生成插件</Btn>
+        </div>
+        <div className="mt-4 space-y-2">
+            {plugins.map((p: Json) => <div key={p.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 p-3 dark:border-slate-800">
+                <div>
+                    <span className="font-medium">{p.name}</span>
+                    <span className="ml-2 rounded-full bg-slate-100 px-2 py-0.5 text-xs dark:bg-slate-800">
+                        {p.status === 'installed' ? '已安装' : p.status === 'disabled' ? '已禁用' : '草稿'}</span>
+                    <span className="ml-1 text-xs text-slate-400">{p.source === 'llm' ? 'LLM 生成' : '模拟生成'}</span>
+                    <div className="text-xs text-slate-500">{p.id} · {p.description}</div>
+                    <div className="text-xs text-slate-500">
+                        工具 {(p.tools || []).map((t: Json) => t.name).join(', ')} · 权限 {(p.permissions || []).join(', ') || '无'}
+                        {' · '}试运行 {p.trial?.ok ? '✓' : '✗'}</div>
+                </div>
+                <div className="flex gap-1">
+                    <Btn onClick={() => show(p.id)}>查看/审批</Btn>
+                    {p.status === 'installed' && <Btn onClick={async () => {
+                        await api(`/admin-api/v1/ai/plugins/${p.id}/disable`, { method: 'POST', body: {} });
+                        load(); notify('已禁用');
+                    }}>禁用</Btn>}
+                    <Btn variant="danger" onClick={async () => {
+                        await api(`/admin-api/v1/ai/plugins/${p.id}`, { method: 'DELETE' });
+                        setDetail(null); load(); notify('已删除');
+                    }}>删除</Btn>
+                </div>
+            </div>)}
+            {!plugins.length && <div className="text-sm text-slate-400">还没有生成插件，上面描述一个试试。</div>}
+        </div>
+        {detail && <div className="mt-4 rounded-lg border border-slate-200 p-4 dark:border-slate-800">
+            <h3 className="font-semibold">{detail.plugin.name} <span className="text-xs text-slate-400">{detail.plugin.id}</span></h3>
+            {(detail.plugin.issues || []).length > 0 && <div className="mt-2 rounded bg-red-50 p-2 text-sm text-red-700 dark:bg-red-950">
+                静态检查问题：{detail.plugin.issues.join('；')}</div>}
+            <div className="mt-2 text-sm">
+                沙箱试运行：{detail.plugin.trial?.ok
+                    ? `✓ ${detail.plugin.trial.tool} 返回 ${detail.plugin.trial.sample}`
+                    : `✗ ${detail.plugin.trial?.error || ''}`}
+            </div>
+            <div className="mt-3">
+                <div className="mb-1 text-sm font-medium">权限审批（安装前逐项确认）</div>
+                {(detail.plugin.permissionDetails || []).map((pd: Json) => <label key={pd.cap}
+                    className="mr-4 inline-flex items-center gap-1 text-sm">
+                    <Check ariaLabel={pd.cap} checked={!!approved[pd.cap]} onChange={(checked: boolean) => setApproved({ ...approved, [pd.cap]: checked })} />
+                    {pd.cap}（{pd.description}）</label>)}
+            </div>
+            <div className="mt-3 flex flex-wrap gap-2">
+                <Btn variant="primary" onClick={async () => {
+                    try {
+                        await api(`/admin-api/v1/ai/plugins/${detail.plugin.id}/install`,
+                            { method: 'POST', body: { approvedCaps: Object.keys(approved).filter((k) => approved[k]) } });
+                        notify('已安装，插件页面与工具即时生效'); load(); show(detail.plugin.id);
+                    } catch (e: Json) { notify(e.message); }
+                }}>批准并安装</Btn>
+                <Btn onClick={async () => {
+                    const r = await api(`/admin-api/v1/ai/plugins/${detail.plugin.id}/export`);
+                    navigator.clipboard?.writeText(JSON.stringify(r, null, 2));
+                    notify('已复制导出包（plugin.json + index.js）');
+                }}>导出</Btn>
+            </div>
+            <div className="mt-3 flex gap-2">
+                <TextInput  placeholder="迭代修改，如：阈值改成 100，再加总库存"
+                    value={refineText} onChange={(e) => setRefineText(e.target.value)} />
+                <Btn onClick={async () => {
+                    try {
+                        notify('迭代生成中…');
+                        await api(`/admin-api/v1/ai/plugins/${detail.plugin.id}/refine`,
+                            { method: 'POST', body: { prompt: refineText } });
+                        notify('已迭代为新草稿，重新审批安装'); load(); show(detail.plugin.id);
+                    } catch (e: Json) { notify(e.message); }
+                }}>迭代</Btn>
+            </div>
+            <details className="mt-3">
+                <summary className="cursor-pointer text-sm text-slate-500">查看生成代码</summary>
+                <pre className="mt-2 max-h-80 overflow-auto rounded bg-slate-50 p-3 text-xs dark:bg-slate-800">{detail.code}</pre>
+                <pre className="mt-2 max-h-60 overflow-auto rounded bg-slate-50 p-3 text-xs dark:bg-slate-800">
+                    {JSON.stringify(detail.manifest, null, 2)}</pre>
+            </details>
+        </div>}
     </div>;
 }
 
@@ -1276,33 +1398,36 @@ function AiGenerate({ role, notify }: Json) {
         <div className={card}>
             <h2 className="mb-3 font-semibold">服务商配置</h2>
             <div className="mb-3 flex flex-wrap gap-2">
-                {presets.map((p: Json) => <button key={p.id} className={btn} onClick={() => applyPreset(p)}>{p.name}</button>)}
+                {presets.map((p: Json) => <Btn variant="ghost" key={p.id} className={btn} onClick={() => applyPreset(p)}>{p.name}</Btn>)}
             </div>
             <div className="grid gap-3 md:grid-cols-3">
                 {[['id', 'ID'], ['name', '名称'], ['baseUrl', 'Base URL'], ['model', '模型'],
                   ['apiKey', 'API Key（留空用环境变量）'], ['apiKeyEnv', 'Key 环境变量名']]
                     .map(([k, t]) => <div key={k}><label className={label}>{t}</label>
-                        <input className={input} type={k === 'apiKey' ? 'password' : 'text'} value={form[k] || ''}
+                        <TextInput  type={k === 'apiKey' ? 'password' : 'text'} value={form[k] || ''}
                             onChange={(e) => setForm({ ...form, [k]: e.target.value })} /></div>)}
                 <div><label className={label}>协议</label>
-                    <select className={input} value={form.type} onChange={(e) => setForm({ ...form, type: e.target.value })}>
-                        <option value="openai-compatible">OpenAI 兼容</option>
-                        <option value="anthropic">Anthropic</option></select></div>
+                    <SelectBox ariaLabel="AI 协议" value={form.type}
+                        onChange={(v: string) => setForm({ ...form, type: v })}
+                        options={[
+                            { value: 'openai-compatible', label: 'OpenAI 兼容' },
+                            { value: 'anthropic', label: 'Anthropic' },
+                        ]} /></div>
                 <div><label className={label}>Temperature</label>
-                    <input type="number" step="0.1" className={input} value={form.temperature}
+                    <TextInput type="number" step="0.1"  value={form.temperature}
                         onChange={(e) => setForm({ ...form, temperature: Number(e.target.value) })} /></div>
                 <div><label className={label}>Max Tokens</label>
-                    <input type="number" className={input} value={form.maxTokens}
+                    <TextInput type="number"  value={form.maxTokens}
                         onChange={(e) => setForm({ ...form, maxTokens: Number(e.target.value) })} /></div>
             </div>
-            <button className={`${primary} mt-3`} onClick={async () => {
+            <Btn variant="primary" className="mt-3" onClick={async () => {
                 try {
                     const exists = providers.some((p) => p.id === form.id);
                     if (exists) await api(`/admin-api/v1/ai/providers/${form.id}`, { method: 'PATCH', body: form });
                     else await api('/admin-api/v1/ai/providers', { method: 'POST', body: form });
                     notify('服务商已保存'); load();
                 } catch (e: Json) { notify(e.message); }
-            }}>保存服务商</button>
+            }}>保存服务商</Btn>
             <div className="mt-4 space-y-2">
                 {providers.map((p: Json) => <div key={p.id}
                     className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 p-3 dark:border-slate-800">
@@ -1312,20 +1437,20 @@ function AiGenerate({ role, notify }: Json) {
                         <div className="text-xs text-slate-500">{p.baseUrl} · {p.model} · Key {p.hasKey ? p.apiKeyMasked : '未配置'}</div>
                     </div>
                     <div className="flex gap-1">
-                        <button className={btn} onClick={() => setForm({ ...form, ...p, apiKey: '' })}>编辑</button>
-                        <button className={btn} onClick={async () => {
+                        <Btn onClick={() => setForm({ ...form, ...p, apiKey: '' })}>编辑</Btn>
+                        <Btn onClick={async () => {
                             try {
                                 const r = await api(`/admin-api/v1/ai/providers/${p.id}/test`, { method: 'POST', body: {} });
                                 notify(`连接成功：${r.model} 回复「${r.reply}」`);
                             } catch (e: Json) { notify(e.message); }
-                        }}>测试连接</button>
-                        {defaultId !== p.id && <button className={btn} onClick={async () => {
+                        }}>测试连接</Btn>
+                        {defaultId !== p.id && <Btn onClick={async () => {
                             await api(`/admin-api/v1/ai/providers/${p.id}`, { method: 'PATCH', body: { isDefault: true } });
                             load(); notify('已设为默认');
-                        }}>设为默认</button>}
-                        <button className={danger} onClick={async () => {
+                        }}>设为默认</Btn>}
+                        <Btn variant="danger" onClick={async () => {
                             await api(`/admin-api/v1/ai/providers/${p.id}`, { method: 'DELETE' }); load();
-                        }}>删除</button>
+                        }}>删除</Btn>
                     </div>
                 </div>)}
                 {!providers.length && <div className="text-sm text-slate-400">
@@ -1334,17 +1459,18 @@ function AiGenerate({ role, notify }: Json) {
             {usage && <div className="mt-3 text-sm text-slate-500">
                 用量：{usage.calls} 次调用 · prompt {usage.totalPromptTokens} tokens · completion {usage.totalCompletionTokens} tokens</div>}
         </div>
+        <AiPluginGen notify={notify} />
         <div className={card}>
             <h2 className="mb-3 font-semibold">AI 对话测试</h2>
             <div className="flex gap-2">
-                <input className={input} value={chatPrompt} onChange={(e) => setChatPrompt(e.target.value)} />
-                <button className={primary} onClick={async () => {
+                <TextInput  value={chatPrompt} onChange={(e) => setChatPrompt(e.target.value)} />
+                <Btn variant="primary" onClick={async () => {
                     try {
                         const r = await api('/admin-api/v1/ai/chat', { method: 'POST', body: { prompt: chatPrompt } });
                         setChatReply(`${r.text}\n\n— ${r.provider} / ${r.model}（${r.usage.promptTokens}+${r.usage.completionTokens} tokens）`);
                         load();
                     } catch (e: Json) { notify(e.message); }
-                }}>发送</button>
+                }}>发送</Btn>
             </div>
             {chatReply && <pre className="mt-3 whitespace-pre-wrap rounded bg-slate-50 p-3 text-sm dark:bg-slate-800">{chatReply}</pre>}
         </div>
@@ -1352,15 +1478,15 @@ function AiGenerate({ role, notify }: Json) {
             <h2 className="mb-2 font-semibold">AI 生成页面</h2>
             <p className="mb-3 text-sm text-slate-500">聊天生成 Schema UI 页面：配置服务商后由 LLM 生成，生成物过同一校验器与权限复检；未配置时走模拟生成。</p>
             <div className="flex gap-2">
-                <input className={input} value={promptText} onChange={(e) => setPromptText(e.target.value)} />
-                <button className={primary} onClick={async () => {
+                <TextInput  value={promptText} onChange={(e) => setPromptText(e.target.value)} />
+                <Btn variant="primary" onClick={async () => {
                     try {
                         const r = await callTool('ai.generate_page', { prompt: promptText }, role);
                         setSchema(r.schema);
                         notify(`已生成（${r.source === 'llm' ? 'LLM' : '模拟'}，${r.validation.nodes} 节点，校验通过）`);
                         load();
                     } catch (e: Json) { notify(e.message); }
-                }}>生成</button>
+                }}>生成</Btn>
             </div>
             {schema && <div className="mt-4"><SchemaPage schema={schema} role={role} notify={notify} /></div>}
         </div>
@@ -1397,23 +1523,23 @@ function AuthGate({ onDone, notify }: Json) {
         <div className={`${card} w-full max-w-sm space-y-3`}>
             <h1 className="text-xl font-bold">Lumen CMS</h1>
             <p className="text-sm text-slate-500">{setupRequired ? '首次运行：创建 Owner 账号' : '登录后台'}</p>
-            <input className={input} placeholder="邮箱" value={form.email}
+            <TextInput  placeholder="邮箱" value={form.email}
                 onChange={(e) => setForm({ ...form, email: e.target.value })} />
-            {mode !== 'forgot' && <input type="password" className={input} placeholder="密码（≥8 位）" value={form.password}
+            {mode !== 'forgot' && <TextInput type="password"  placeholder="密码（≥8 位）" value={form.password}
                 onChange={(e) => setForm({ ...form, password: e.target.value })} />}
             {setupRequired && <>
-                <input className={input} placeholder="显示名" value={form.displayName}
+                <TextInput  placeholder="显示名" value={form.displayName}
                     onChange={(e) => setForm({ ...form, displayName: e.target.value })} />
-                <input className={input} placeholder="Setup Token（若服务端设置了 CMS_SETUP_TOKEN）" value={form.setupToken}
+                <TextInput  placeholder="Setup Token（若服务端设置了 CMS_SETUP_TOKEN）" value={form.setupToken}
                     onChange={(e) => setForm({ ...form, setupToken: e.target.value })} />
             </>}
-            {mode === 'reset' && <input className={input} placeholder="重置 token" value={form.setupToken}
+            {mode === 'reset' && <TextInput  placeholder="重置 token" value={form.setupToken}
                 onChange={(e) => setForm({ ...form, setupToken: e.target.value })} />}
-            <button className={`${primary} w-full`} onClick={submit}>
-                {setupRequired ? '创建 Owner 并进入' : mode === 'forgot' ? '发送重置' : mode === 'reset' ? '重置密码' : '登录'}</button>
+            <Btn variant="primary" className="w-full" onClick={submit}>
+                {setupRequired ? '创建 Owner 并进入' : mode === 'forgot' ? '发送重置' : mode === 'reset' ? '重置密码' : '登录'}</Btn>
             {!setupRequired && <div className="flex justify-between text-sm">
-                <button className="text-indigo-600" onClick={() => setMode(mode === 'forgot' ? 'login' : 'forgot')}>
-                    {mode === 'forgot' ? '返回登录' : '忘记密码'}</button>
+                <Btn variant="ghost" className="text-indigo-600" onClick={() => setMode(mode === 'forgot' ? 'login' : 'forgot')}>
+                    {mode === 'forgot' ? '返回登录' : '忘记密码'}</Btn>
                 <span className="text-slate-400">邀请链接可直接打开接受</span>
             </div>}
         </div>
@@ -1426,13 +1552,15 @@ export default function Admin(props: Json) {
     const [view, setView] = useState('dashboard');
     const [schema, setSchema] = useState<Json>(null);
     const [composition, setComposition] = useState<Json>(props.composition);
-    const [toast, setToast] = useState('');
     const [palette, setPalette] = useState(false);
-    const [paletteQ, setPaletteQ] = useState('');
     const [dark, setDark] = useState(false);
-    const notify = useCallback((msg: string) => {
-        setToast(msg);
-        setTimeout(() => setToast(''), 4000);
+    const notify = useCallback((msg: string) => notifyToast(msg), []);
+    useEffect(() => {
+        const agent = createAgent({
+            allow: (step: Json) => !step.confirm || confirm(step.confirm),
+        });
+        const unregister = registerTools(agent, { allow: () => true });
+        return () => { unregister?.(); };
     }, []);
     const reloadSchema = useCallback(async () => {
         try { setSchema(await api(`${apiBase}/schema`)); } catch { /* 未登录 */ }
@@ -1480,7 +1608,7 @@ export default function Admin(props: Json) {
     if (!checked) return <div className="p-8 text-slate-400">加载中…</div>;
     if (!user) return <>
         <AuthGate onDone={(u: Json) => setUser(u)} notify={notify} />
-        {toast && <div className="fixed bottom-4 right-4 rounded-lg bg-slate-900 px-4 py-2 text-sm text-white">{toast}</div>}
+        <Toasts />
     </>;
 
     const renderView = () => {
@@ -1518,39 +1646,30 @@ export default function Admin(props: Json) {
             <aside className="sticky top-0 flex h-screen w-60 shrink-0 flex-col border-r border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
                 <div className="mb-1 text-lg font-bold">Lumen CMS</div>
                 <div className="mb-4 text-xs text-slate-500">AI 原生 · Laravel Rust + Lumen 插件</div>
-                <button className={`${btn} mb-3 text-left`} onClick={() => setPalette(true)}>⌘K 命令面板</button>
+                <Btn className="mb-3 text-left" onClick={() => setPalette(true)}>⌘K 命令面板</Btn>
                 <nav className="flex-1 space-y-0.5 overflow-auto">
-                    {nav.map(([v, t]) => <button key={v} onClick={() => setView(v)}
+                    {nav.map(([v, t]) => <Btn variant="ghost" key={v} onClick={() => setView(v)}
                         className={`block w-full rounded-lg px-3 py-2 text-left text-sm ${view === v
                             ? 'bg-indigo-50 font-medium text-indigo-700 dark:bg-indigo-950'
-                            : 'hover:bg-slate-100 dark:hover:bg-slate-800'}`}>{t}</button>)}
+                            : 'hover:bg-slate-100 dark:hover:bg-slate-800'}`}>{t}</Btn>)}
                 </nav>
                 <div className="border-t border-slate-200 pt-3 text-sm dark:border-slate-800">
                     <div className="font-medium">{user.displayName || user.email}</div>
                     <div className="text-xs text-slate-500">{user.email} · {user.role}</div>
                     <div className="mt-2 flex gap-2">
-                        <button className={btn} onClick={() => setDark(!dark)}>{dark ? '☀️' : '🌙'}</button>
-                        <button className={btn} onClick={async () => {
+                        <Btn onClick={() => setDark(!dark)}>{dark ? '☀️' : '🌙'}</Btn>
+                        <Btn onClick={async () => {
                             await api('/admin-api/v1/auth/logout', { method: 'POST', body: {} }).catch(() => {});
                             localStorage.removeItem('cms-token'); setUser(null);
-                        }}>登出</button>
+                        }}>登出</Btn>
                     </div>
                 </div>
             </aside>
             <main className="min-w-0 flex-1 p-6">{renderView()}</main>
         </div>
-        {palette && <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/40 pt-24"
-            onClick={() => setPalette(false)}>
-            <div className={`${card} w-full max-w-lg`} onClick={(e) => e.stopPropagation()}>
-                <input autoFocus className={input} placeholder="跳转到页面…" value={paletteQ}
-                    onChange={(e) => setPaletteQ(e.target.value)} />
-                <div className="mt-2 max-h-80 overflow-auto">
-                    {nav.filter(([, t]) => t.toLowerCase().includes(paletteQ.toLowerCase()))
-                        .map(([v, t]) => <button key={v} className="block w-full rounded px-3 py-2 text-left text-sm hover:bg-slate-100 dark:hover:bg-slate-800"
-                            onClick={() => { setView(v); setPalette(false); setPaletteQ(''); }}>{t}</button>)}
-                </div>
-            </div>
-        </div>}
-        {toast && <div className="fixed bottom-4 right-4 z-50 max-w-md rounded-lg bg-slate-900 px-4 py-2 text-sm text-white shadow-lg">{toast}</div>}
+        <CommandPalette open={palette} onOpenChange={setPalette}
+            items={nav.map(([v, t]) => ({ value: v, label: t }))}
+            onRun={(it: Json) => setView(it.value)} />
+        <Toasts />
     </div>;
 }

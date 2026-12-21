@@ -2,6 +2,7 @@ mod app;
 pub mod cms;
 pub mod ai;
 pub mod full;
+pub mod genplugin;
 pub mod storage;
 pub mod config;
 mod console;

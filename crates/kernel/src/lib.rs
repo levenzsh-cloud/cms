@@ -79,6 +79,10 @@ pub fn role_caps(role: &str) -> &'static [&'static str] {
 pub struct Manifest {
     pub id: String,
     #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
     pub version: String,
     #[serde(default)]
     pub entry: Option<String>,
@@ -439,6 +443,22 @@ impl Kernel {
             drop(st);
             self.audit("kernel", "plugin.pending", &format!("{dep}（依赖消失）"), true);
         }
+        true
+    }
+
+    /// 彻底移除插件（禁用 + 删除 fiber），用于卸载/重装生成插件
+    pub fn remove_plugin(self: &Arc<Self>, id: &str) -> bool {
+        let existed = self.state.lock().unwrap().fibers.contains_key(id);
+        if !existed {
+            return false;
+        }
+        self.disable_plugin(id);
+        {
+            let mut st = self.state.lock().unwrap();
+            st.fibers.remove(id);
+            st.fiber_order.retain(|f| f != id);
+        }
+        self.audit("kernel", "plugin.remove", id, true);
         true
     }
 
