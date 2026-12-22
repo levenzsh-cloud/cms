@@ -1013,6 +1013,76 @@ fn totp_verify(secret_b32: &str, code: &str) -> bool {
     totp_match(secret_b32, code).is_some()
 }
 
+
+/* ---- 插件签名与信任（Ed25519）---- */
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if s.len() % 2 != 0 { return None; }
+    (0..s.len()).step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+}
+
+/// 包规范字节：递归排序键的确定性 JSON（与客户端字段顺序/转义无关）
+fn canonical_json(v: &Json) -> String {
+    match v {
+        Json::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let inner: Vec<String> = keys.iter()
+                .map(|k| format!("{}:{}", Json::String((*k).clone()), canonical_json(&map[*k])))
+                .collect();
+            format!("{{{}}}", inner.join(","))
+        }
+        Json::Array(items) => format!("[{}]",
+            items.iter().map(canonical_json).collect::<Vec<_>>().join(",")),
+        // 框架 TrimStrings 会修剪请求字符串，规范化时统一 trim 保证签/验一致
+        Json::String(s) => Json::String(s.trim().to_string()).to_string(),
+        other => other.to_string(),
+    }
+}
+fn package_bytes(manifest: &Json, code: &str) -> Vec<u8> {
+    canonical_json(&json!({"manifest": manifest, "code": code})).into_bytes()
+}
+
+/// 本实例签名密钥（首次使用时生成，PKCS8 存 settings；公钥可公开）
+fn instance_keypair(db: &mut Json) -> (String, Vec<u8>) {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    if db["settings"].is_null() { db["settings"] = json!({}); }
+    if let Some(pkcs8_hex) = db["settings"]["signingKeyPkcs8"].as_str() {
+        if let Some(bytes) = hex_decode(pkcs8_hex) {
+            if let Ok(kp) = Ed25519KeyPair::from_pkcs8(&bytes) {
+                return (hex_encode(kp.public_key().as_ref()), bytes);
+            }
+        }
+    }
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("keygen");
+    let bytes = pkcs8.as_ref().to_vec();
+    let kp = Ed25519KeyPair::from_pkcs8(&bytes).expect("keypair");
+    db["settings"]["signingKeyPkcs8"] = json!(hex_encode(&bytes));
+    (hex_encode(kp.public_key().as_ref()), bytes)
+}
+
+fn sign_package(db: &mut Json, manifest: &Json, code: &str) -> (String, String) {
+    use ring::signature::Ed25519KeyPair;
+    let (public_key, pkcs8) = instance_keypair(db);
+    let kp = Ed25519KeyPair::from_pkcs8(&pkcs8).expect("keypair");
+    let sig = kp.sign(&package_bytes(manifest, code));
+    (public_key, hex_encode(sig.as_ref()))
+}
+
+fn verify_package(public_key_hex: &str, signature_hex: &str, manifest: &Json, code: &str) -> bool {
+    use ring::signature::{UnparsedPublicKey, ED25519};
+    let (Some(pk), Some(sig)) = (hex_decode(public_key_hex), hex_decode(signature_hex))
+    else { return false };
+    UnparsedPublicKey::new(&ED25519, &pk)
+        .verify(&package_bytes(manifest, code), &sig).is_ok()
+}
+
 /// 任务队列：持久化在 db.jobs，后台线程周期处理（webhook 重试等）。
 pub fn enqueue_job(db: &mut Json, kind: &str, payload: Json, run_at: i64) {
     if db["jobs"].is_null() { db["jobs"] = json!([]); }
@@ -2018,6 +2088,144 @@ async fn admin(
             }
             audit(&mut db, &auth.actor, "plugin.settings", id, "");
             return ok(json!({"plugin": id, "values": db["kv"][id]["settings"]}));
+        }
+        ("GET", [p, s2]) if p == "marketplace" && s2 == "catalog" => {
+            let db = cms.db.lock().unwrap();
+            let catalog: Json = std::fs::read_to_string(
+                std::env::var("CMS_MARKETPLACE_CATALOG")
+                    .unwrap_or_else(|_| "../marketplace/catalog.json".to_string()))
+                .ok().and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_else(|| json!([]));
+            let installed: Vec<String> = db["generatedPlugins"].as_array().cloned()
+                .unwrap_or_default().iter()
+                .filter(|p| p["status"] == "installed")
+                .filter_map(|p| p["id"].as_str().map(|s| s.to_string())).collect();
+            let publishers = db["settings"]["trustedPublishers"].clone();
+            return ok(json!({"catalog": catalog, "installed": installed,
+                "trustedPublishers": if publishers.is_array() { publishers } else { json!([]) }}));
+        }
+        ("GET", [p, s2]) if p == "marketplace" && s2 == "identity" => {
+            if let Err(r) = auth.require("plugin:manage") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            let (public_key, _) = instance_keypair(&mut db);
+            return ok(json!({"publicKey": public_key,
+                "note": "把公钥给其他实例加入「信任的发布者」，你签名的插件包在对方处显示为已验证"}));
+        }
+        ("POST", [p, s2]) if p == "marketplace" && s2 == "publishers" => {
+            if let Err(r) = auth.require("plugin:manage") { return r; }
+            let name = body["name"].as_str().unwrap_or("").trim().to_string();
+            let key = body["publicKey"].as_str().unwrap_or("").trim().to_string();
+            if name.is_empty() || hex_decode(&key).map(|b| b.len()) != Some(32) {
+                return fail(422, "validation_failed", "需要发布者名称与 32 字节 Ed25519 公钥（hex）");
+            }
+            let mut db = cms.db.lock().unwrap();
+            if db["settings"].is_null() { db["settings"] = json!({}); }
+            if !db["settings"]["trustedPublishers"].is_array() {
+                db["settings"]["trustedPublishers"] = json!([]);
+            }
+            let list = db["settings"]["trustedPublishers"].as_array_mut().unwrap();
+            list.retain(|p| p["publicKey"] != key);
+            list.push(json!({"name": name, "publicKey": key, "addedAt": now()}));
+            audit(&mut db, &auth.actor, "marketplace.publisher.add", &name, "");
+            return ok(json!({"trustedPublishers": db["settings"]["trustedPublishers"]}));
+        }
+        ("DELETE", [p, s2, key]) if p == "marketplace" && s2 == "publishers" => {
+            if let Err(r) = auth.require("plugin:manage") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            if db["settings"]["trustedPublishers"].is_array() {
+                db["settings"]["trustedPublishers"] = json!(
+                    db["settings"]["trustedPublishers"].as_array().cloned().unwrap_or_default()
+                        .into_iter().filter(|p| p["publicKey"] != *key).collect::<Vec<_>>());
+            }
+            audit(&mut db, &auth.actor, "marketplace.publisher.remove", key, "");
+            return ok(json!({"trustedPublishers": db["settings"]["trustedPublishers"]}));
+        }
+        ("POST", [p, s2]) if p == "marketplace" && s2 == "install" => {
+            if let Err(r) = auth.require("plugin:manage") { return r; }
+            let pkg = &body["package"];
+            let manifest = pkg["manifest"].clone();
+            let code = pkg["code"].as_str().unwrap_or("").to_string();
+            let id = manifest["id"].as_str().unwrap_or("").to_string();
+            if id.is_empty() || code.is_empty() {
+                return fail(422, "validation_failed", "插件包缺少 manifest.id 或 code");
+            }
+            // 信任判定：签名有效且发布者在信任名单 = verified；
+            // 签名无效 = 直接拒绝；无签名/未知发布者 = 需显式确认 + 能力审批
+            let signature = pkg["signature"].as_str().unwrap_or("");
+            let publisher_key = pkg["publisherPublicKey"].as_str().unwrap_or("");
+            let (trust, publisher_name) = if !signature.is_empty() {
+                if !verify_package(publisher_key, signature, &manifest, &code) {
+                    return fail(422, "bad_signature",
+                        "签名验证失败：包内容与签名不匹配，已拒绝安装");
+                }
+                let db = cms.db.lock().unwrap();
+                let trusted = db["settings"]["trustedPublishers"].as_array().cloned()
+                    .unwrap_or_default().into_iter()
+                    .find(|p| p["publicKey"] == publisher_key);
+                match trusted {
+                    Some(p) => ("verified", p["name"].as_str().unwrap_or("").to_string()),
+                    None => ("signed-untrusted", pkg["publisher"].as_str().unwrap_or("未知发布者").to_string()),
+                }
+            } else {
+                ("unsigned", pkg["publisher"].as_str().unwrap_or("未知发布者").to_string())
+            };
+            if trust != "verified" && body["allowUntrusted"].as_bool() != Some(true) {
+                return fail(403, "untrusted_package", &format!(
+                    "该包信任级别为 {trust}（发布者：{publisher_name}）。确认风险后以 allowUntrusted 重新提交"));
+            }
+            // 静态检查 + 沙箱试运行（与 AI 生成插件同一管线）
+            let issues = crate::genplugin::validate_package(
+                &manifest, &code, &crate::cms::tool_infos(&cms.kernel));
+            if !issues.is_empty() {
+                return fail(422, "validation", &format!("静态检查未通过：{}", issues.join("；")));
+            }
+            let manifest_typed: cms_kernel::Manifest =
+                match serde_json::from_value(manifest.clone()) {
+                    Ok(m) => m,
+                    Err(e) => return fail(422, "validation", &e.to_string()),
+                };
+            let trial = cms.trial_plugin(&manifest_typed, &code).await;
+            if trial["ok"].as_bool() != Some(true) {
+                return fail(422, "trial_failed", "沙箱试运行未通过，不能安装");
+            }
+            // 能力审批（verified 也不能跳过）
+            let approved: Vec<String> = body["approvedCaps"].as_array().cloned()
+                .unwrap_or_default().iter()
+                .filter_map(|c| c.as_str().map(|s| s.to_string())).collect();
+            let required: Vec<String> = manifest["permissions"].as_array().cloned()
+                .unwrap_or_default().iter()
+                .filter_map(|c| c.as_str().map(|s| s.to_string())).collect();
+            let missing: Vec<&String> = required.iter()
+                .filter(|c| !approved.contains(c)).collect();
+            if !missing.is_empty() {
+                return fail(403, "approval_required", &format!(
+                    "未批准能力: {}", missing.iter().map(|s| s.as_str())
+                        .collect::<Vec<_>>().join(", ")));
+            }
+            cms.kernel.remove_plugin(&id);
+            cms.register_sandbox_plugin(manifest_typed, code.clone(), "marketplace");
+            {
+                let mut db = cms.db.lock().unwrap();
+                if !db["generatedPlugins"].is_array() { db["generatedPlugins"] = json!([]); }
+                let record = json!({
+                    "id": id, "manifest": manifest, "code": code,
+                    "status": "installed", "source": "marketplace",
+                    "trust": trust, "publisher": publisher_name,
+                    "publisherPublicKey": publisher_key, "signature": signature,
+                    "approvedCaps": approved, "issues": [], "trial": trial,
+                    "createdAt": now(), "updatedAt": now()});
+                let list = db["generatedPlugins"].as_array_mut().unwrap();
+                if let Some(existing) = list.iter_mut().find(|p| p["id"] == id) {
+                    *existing = record;
+                } else {
+                    list.push(record);
+                }
+                audit(&mut db, &auth.actor, "marketplace.install", &id,
+                      &format!("{trust} by {publisher_name}"));
+            }
+            cms.save();
+            return ok(json!({"ok": true, "id": id, "trust": trust,
+                             "publisher": publisher_name}));
         }
         ("GET", [p, s2]) if p == "seo" && s2 == "audit" => {
             let db = cms.db.lock().unwrap();
@@ -3680,7 +3888,7 @@ fn plugin_summary(p: &Json) -> Json {
         "id": p["id"], "name": p["manifest"]["name"],
         "description": p["manifest"]["description"],
         "version": p["manifest"]["version"],
-        "status": p["status"], "source": p["source"],
+        "status": p["status"], "source": p["source"], "trust": p["trust"], "publisher": p["publisher"],
         "permissions": p["manifest"]["permissions"],
         "permissionDetails": p["manifest"]["permissions"].as_array().cloned()
             .unwrap_or_default().iter()
@@ -3963,6 +4171,25 @@ async fn ai_plugin_api(
             cms.save();
             ok(json!({"ok": true}))
         }
+        ("GET", [id, r]) if r == "export-signed" => {
+            if let Err(r) = auth.require("plugin:manage") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            let found = db["generatedPlugins"].as_array().cloned().unwrap_or_default()
+                .into_iter().find(|p| p["id"] == *id);
+            match found {
+                Some(p) => {
+                    let code = p["code"].as_str().unwrap_or("").to_string();
+                    let (public_key, signature) =
+                        sign_package(&mut db, &p["manifest"], &code);
+                    ok(json!({"package": {
+                        "manifest": p["manifest"], "code": code,
+                        "publisher": "本实例", "publisherPublicKey": public_key,
+                        "signature": signature},
+                        "note": "把 package 发给其他实例，在插件市场粘贴安装；对方把你的公钥加入信任名单后显示为已验证"}))
+                }
+                None => fail(404, "not_found", "生成插件不存在"),
+            }
+        }
         ("GET", [id, r]) if r == "export" => {
             let db = cms.db.lock().unwrap();
             match db["generatedPlugins"].as_array().cloned().unwrap_or_default()
@@ -3977,5 +4204,24 @@ async fn ai_plugin_api(
             }
         }
         _ => fail(404, "not_found", "路由不存在"),
+    }
+}
+
+#[cfg(test)]
+mod signing_tests {
+    use super::*;
+    #[test]
+    fn sign_verify_roundtrip() {
+        let mut db = json!({"settings": {}});
+        let manifest = json!({"id": "acme.x", "name": "测试", "permissions": ["content:read"],
+                              "contributes": {"menus": [{"id": "m", "order": 50}]}});
+        let code = "export default {}";
+        let (pk, sig) = sign_package(&mut db, &manifest, code);
+        assert!(verify_package(&pk, &sig, &manifest, code));
+        // 字段顺序不同也应通过（规范化）
+        let reordered: Json = serde_json::from_str(
+            r#"{"contributes":{"menus":[{"order":50,"id":"m"}]},"permissions":["content:read"],"name":"测试","id":"acme.x"}"#).unwrap();
+        assert!(verify_package(&pk, &sig, &reordered, code));
+        assert!(!verify_package(&pk, &sig, &manifest, "tampered"));
     }
 }

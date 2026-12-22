@@ -7,7 +7,7 @@ import {
 import {
     Activity, BarChart3, Bell, Blocks, Bot, Calendar, FileText, Gauge, Globe, Image as ImageIcon,
     Inbox, KeyRound, Layers, LogOut, Mail, MessageSquare, Moon, Palette, Puzzle, Rss, Search,
-    Settings as SettingsIcon, ShoppingCart, Sparkles, Sun, UserRound, Users,
+    Settings as SettingsIcon, ShoppingCart, Sparkles, Store, Sun, UserRound, Users,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
@@ -1713,6 +1713,102 @@ function Account({ user, notify }: Json) {
     </div>;
 }
 
+function Marketplace({ notify }: Json) {
+    const [data, setData] = useState<Json>(null);
+    const [identity, setIdentity] = useState('');
+    const [pubForm, setPubForm] = useState({ name: '', publicKey: '' });
+    const [pkgText, setPkgText] = useState('');
+    const [allowUntrusted, setAllowUntrusted] = useState(false);
+    const load = () => {
+        api('/admin-api/v1/marketplace/catalog').then(setData).catch((e) => notify(e.message));
+        api('/admin-api/v1/marketplace/identity').then((d) => setIdentity(d.publicKey)).catch(() => {});
+    };
+    useEffect(() => { load(); }, []);
+    if (!data) return <div className="text-muted-foreground">加载中…</div>;
+    const addPublisher = async () => {
+        try {
+            await api('/admin-api/v1/marketplace/publishers', { method: 'POST', body: pubForm });
+            setPubForm({ name: '', publicKey: '' }); notify('已加入信任名单'); load();
+        } catch (e: Json) { notify(e.message); }
+    };
+    const removePublisher = async (key: string) => {
+        await api(`/admin-api/v1/marketplace/publishers/${key}`, { method: 'DELETE' });
+        notify('已移除'); load();
+    };
+    const install = async () => {
+        let pkg: Json;
+        try {
+            const parsed = JSON.parse(pkgText);
+            pkg = parsed.package || parsed;
+        } catch { notify('插件包不是有效 JSON'); return; }
+        try {
+            const r = await api('/admin-api/v1/marketplace/install', { method: 'POST', body: {
+                package: pkg, allowUntrusted,
+                approvedCaps: pkg.manifest?.permissions || [],
+            } });
+            notify(`已安装 ${r.id}（信任级别：${r.trust}，发布者：${r.publisher}）`);
+            setPkgText(''); load();
+        } catch (e: Json) { notify(e.message); }
+    };
+    return <div className="space-y-4">
+        <div>
+            <h1 className="text-[26px] font-semibold tracking-tight">插件市场</h1>
+            <p className="mt-1 text-sm text-muted-foreground">
+                Ed25519 签名包 + 信任发布者名单。签名无效直接拒绝；未信任包需显式确认；能力审批对所有包生效。
+            </p>
+        </div>
+        <div className="grid gap-4 md:grid-cols-2">
+            {(data.catalog || []).map((c: Json) => (
+                <div key={c.id} className={card}>
+                    <div className="flex items-center gap-2">
+                        <h2 className="font-semibold">{c.name}</h2>
+                        <Badge variant="secondary">{c.source === 'builtin' ? '内置' : '示例'}</Badge>
+                        {c.installedByDefault && <Badge>已随系统启用</Badge>}
+                        {(data.installed || []).includes(c.id) && <Badge>已安装</Badge>}
+                    </div>
+                    <p className="mt-1 text-sm text-muted-foreground">{c.description}</p>
+                    <div className="mt-2 text-xs text-muted-foreground">
+                        {c.id} · v{c.version} · {c.publisher} · 能力：{(c.permissions || []).join(', ') || '无'}
+                    </div>
+                </div>
+            ))}
+        </div>
+        <div className={card}>
+            <h2 className="mb-1 font-semibold">安装插件包</h2>
+            <p className="mb-3 text-sm text-muted-foreground">粘贴签名插件包 JSON（manifest + code + signature）。</p>
+            <TextArea rows={6} value={pkgText} onChange={(e: Json) => setPkgText(e.target.value)}
+                placeholder='{"manifest": {...}, "code": "...", "signature": "...", "publisherPublicKey": "..."}' />
+            <label className="mt-3 flex items-center gap-2 text-sm">
+                <Check checked={allowUntrusted} onChange={setAllowUntrusted} ariaLabel="允许未信任包" />
+                我确认安装未签名/未信任发布者的包（能力仍逐项审批）
+            </label>
+            <div className="mt-3"><Btn variant="primary" onClick={install}>验证并安装</Btn></div>
+        </div>
+        <div className={card}>
+            <h2 className="mb-1 font-semibold">信任的发布者</h2>
+            <p className="mb-3 text-sm text-muted-foreground">名单内发布者签名的包显示为「已验证」。</p>
+            {(data.trustedPublishers || []).map((p: Json) => (
+                <div key={p.publicKey} className="flex items-center gap-3 border-b border-border py-2 text-sm last:border-0">
+                    <span className="font-medium">{p.name}</span>
+                    <code className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">{p.publicKey}</code>
+                    <Btn variant="danger" onClick={() => removePublisher(p.publicKey)}>移除</Btn>
+                </div>
+            ))}
+            <div className="mt-3 flex flex-wrap gap-2">
+                <TextInput className="max-w-48" placeholder="发布者名称" value={pubForm.name}
+                    onChange={(e: Json) => setPubForm({ ...pubForm, name: e.target.value })} />
+                <TextInput className="min-w-72 flex-1" placeholder="Ed25519 公钥（hex）" value={pubForm.publicKey}
+                    onChange={(e: Json) => setPubForm({ ...pubForm, publicKey: e.target.value })} />
+                <Btn onClick={addPublisher}>加入信任名单</Btn>
+            </div>
+            {identity && <div className="mt-4 text-sm text-muted-foreground">
+                本实例公钥（给别人加入信任名单用）：
+                <code className="mt-1 block break-all rounded bg-muted p-2 font-mono text-xs">{identity}</code>
+            </div>}
+        </div>
+    </div>;
+}
+
 function Plugins({ composition, role, notify, refreshComposition }: Json) {
     const [pageKey, setPageKey] = useState('');
     const [pageSchema, setPageSchema] = useState<Json>(null);
@@ -2138,7 +2234,8 @@ export default function Admin(props: Json) {
                 { view: 'ai', label: 'AI 服务商', icon: Sparkles },
                 { view: 'agents', label: 'AI Agents', icon: Bot },
                 { view: 'api-keys', label: 'API Keys', icon: KeyRound },
-                { view: 'plugins', label: '插件', icon: Puzzle }] },
+                { view: 'plugins', label: '插件', icon: Puzzle },
+                { view: 'marketplace', label: '插件市场', icon: Store }] },
             { label: '站点', items: [
                 { view: 'appearance', label: '外观', icon: Palette },
                 { view: 'visibility', label: 'Visibility', icon: Globe },
@@ -2222,6 +2319,7 @@ export default function Admin(props: Json) {
             case 'seo': return <SeoGeo notify={notify} go={setView} />;
             case 'settings': return <Settings notify={notify} reloadSchema={reloadSchema} />;
             case 'account': return <Account user={user} notify={notify} />;
+            case 'marketplace': return <Marketplace notify={notify} />;
             case 'plugins': return <Plugins composition={composition} role={role} notify={notify}
                 refreshComposition={refreshComposition} />;
             case 'ai': return <AiGenerate role={role} notify={notify} />;
