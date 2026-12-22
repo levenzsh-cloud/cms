@@ -225,3 +225,29 @@ pub fn record_usage(db: &mut Json, r: &ChatResult, purpose: &str) {
         usage.drain(0..drop);
     }
 }
+
+/// 调用服务商 embeddings（OpenAI 兼容 /embeddings）
+pub async fn embed(provider: &Json, texts: &[String], model: &str)
+    -> Result<Vec<Vec<f64>>, String>
+{
+    let base = provider["baseUrl"].as_str().unwrap_or("").trim_end_matches('/');
+    let key = provider["_resolvedKey"].as_str().unwrap_or("");
+    let client = reqwest::Client::new();
+    let resp = client.post(format!("{base}/embeddings"))
+        .bearer_auth(key)
+        .json(&json!({"model": model, "input": texts}))
+        .send().await.map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let body: Json = resp.json().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("embeddings HTTP {status}: {body}"));
+    }
+    let mut out: Vec<(usize, Vec<f64>)> = body["data"].as_array().cloned()
+        .unwrap_or_default().iter().map(|d| {
+            (d["index"].as_u64().unwrap_or(0) as usize,
+             d["embedding"].as_array().cloned().unwrap_or_default().iter()
+                 .filter_map(|v| v.as_f64()).collect())
+        }).collect();
+    out.sort_by_key(|(i, _)| *i);
+    Ok(out.into_iter().map(|(_, v)| v).collect())
+}

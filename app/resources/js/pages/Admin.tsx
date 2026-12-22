@@ -7,7 +7,7 @@ import {
 import {
     Activity, BarChart3, Bell, Blocks, Bot, Calendar, FileText, Gauge, Globe, Image as ImageIcon,
     Inbox, KeyRound, Layers, LogOut, Mail, MessageSquare, Moon, Palette, Puzzle, Rss, Search,
-    Settings as SettingsIcon, ClipboardCheck, ShoppingCart, Sparkles, Store, Sun, UserRound, Users,
+    Settings as SettingsIcon, BookOpen, ClipboardCheck, ShoppingCart, Sparkles, Store, Sun, UserRound, Users,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
@@ -1624,6 +1624,52 @@ function Settings({ notify, reloadSchema }: Json) {
     </div>;
 }
 
+function PasskeySection({ notify }: Json) {
+    const [keys, setKeys] = useState<Json[]>([]);
+    const load = () => api('/admin-api/v1/auth/me')
+        .then((d) => setKeys(d.user?.passkeys || [])).catch(() => {});
+    useEffect(() => { load(); }, []);
+    const register = async () => {
+        try {
+            const { challengeId, options } = await api(
+                '/admin-api/v1/auth/passkey/register-options', { method: 'POST', body: {} });
+            const cred: Json = await navigator.credentials.create({ publicKey: {
+                ...options,
+                challenge: b64urlToBuf(options.challenge),
+                user: { ...options.user, id: b64urlToBuf(options.user.id) },
+                excludeCredentials: (options.excludeCredentials || []).map((c: Json) => ({
+                    type: 'public-key', id: b64urlToBuf(c.id) })),
+            } });
+            await api('/admin-api/v1/auth/passkey/register', { method: 'POST', body: {
+                challengeId, name: navigator.platform || 'Passkey',
+                credential: { id: cred.id, response: {
+                    clientDataJSON: bufToB64url(cred.response.clientDataJSON),
+                    attestationObject: bufToB64url(cred.response.attestationObject),
+                } },
+            } });
+            notify('Passkey 已注册，下次可免密登录');
+            load();
+        } catch (e: Json) { notify(e.message || 'Passkey 注册取消'); }
+    };
+    return <div className={card}>
+        <h2 className="mb-1 font-semibold">Passkey{keys.length > 0 &&
+            <Badge className="ml-2">{keys.length} 个</Badge>}</h2>
+        <p className="mb-3 text-sm text-muted-foreground">
+            用指纹/面容/安全密钥免密登录（WebAuthn ES256）。生产环境需 HTTPS 与正确的 CMS_RP_ID。
+        </p>
+        {keys.map((k: Json) => (
+            <div key={k.credId} className="flex items-center gap-3 border-b border-border py-2 text-sm last:border-0">
+                <span className="font-medium">{k.name}</span>
+                <code className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">{k.credId}</code>
+                <span className="text-xs text-muted-foreground">
+                    {k.lastUsedAt ? `最近使用 ${new Date(k.lastUsedAt * 1000).toLocaleDateString()}` : '未使用'}
+                </span>
+            </div>
+        ))}
+        <div className="mt-3"><Btn variant="primary" onClick={register}>注册 Passkey</Btn></div>
+    </div>;
+}
+
 function MfaSection({ user, notify }: Json) {
     const [enabled, setEnabled] = useState(!!user?.mfaEnabled);
     const [setup, setSetup] = useState<Json>(null);
@@ -1710,6 +1756,76 @@ function Account({ user, notify }: Json) {
             </div>
         </div>
         <MfaSection user={user} notify={notify} />
+        <PasskeySection notify={notify} />
+    </div>;
+}
+
+function Rag({ notify }: Json) {
+    const [status, setStatus] = useState<Json>(null);
+    const [query, setQuery] = useState('');
+    const [result, setResult] = useState<Json>(null);
+    const [busy, setBusy] = useState(false);
+    const load = () => api('/admin-api/v1/rag/status').then(setStatus).catch(() => {});
+    useEffect(() => { load(); }, []);
+    const reindex = async () => {
+        setBusy(true);
+        try {
+            const r = await api('/admin-api/v1/rag/reindex', { method: 'POST', body: {} });
+            notify(`已索引 ${r.indexed} 个文本块（模型：${r.model}）`);
+            load();
+        } catch (e: Json) { notify(e.message); }
+        setBusy(false);
+    };
+    const ask = async () => {
+        if (!query.trim()) return;
+        setBusy(true);
+        try {
+            setResult(await api('/admin-api/v1/rag/ask',
+                { method: 'POST', body: { query, topK: 5 } }));
+        } catch (e: Json) { notify(e.message); }
+        setBusy(false);
+    };
+    return <div className="space-y-4">
+        <div>
+            <h1 className="text-[26px] font-semibold tracking-tight">知识检索（RAG）</h1>
+            <p className="mt-1 text-sm text-muted-foreground">
+                已发布内容分块向量化后语义检索；配置 AI 服务商时用其 embedding 模型，
+                未配置时用本地哈希嵌入兜底。AI/MCP 可通过 content.search 工具检索。
+            </p>
+        </div>
+        <div className={card + ' flex items-center justify-between'}>
+            <div className="text-sm">
+                <span className="font-medium">索引状态：</span>
+                {status?.indexed ? `${status.indexed} 个文本块 · 模型 ${status.model} · ${new Date(status.indexedAt * 1000).toLocaleString()}` : '尚未建立索引'}
+            </div>
+            <Btn variant="primary" onClick={reindex} disabled={busy}>重建索引</Btn>
+        </div>
+        <div className={card}>
+            <div className="flex gap-2">
+                <TextInput className="flex-1" placeholder="问点什么，比如：椅子保修多久？支持 OEM 吗？"
+                    value={query} onChange={(e: Json) => setQuery(e.target.value)}
+                    onKeyDown={(e: Json) => e.key === 'Enter' && ask()} />
+                <Btn variant="primary" onClick={ask} disabled={busy}>提问</Btn>
+            </div>
+            {result && <div className="mt-4 space-y-4">
+                <div className="rounded-lg bg-muted/50 p-4 text-sm leading-relaxed whitespace-pre-wrap">
+                    {result.answer}
+                    <div className="mt-2 text-xs text-muted-foreground">
+                        来源：{result.source === 'llm' ? 'AI 生成（带引用）' : '资料摘录（未配置 AI 服务商）'}
+                    </div>
+                </div>
+                {(result.hits || []).map((h: Json, i: number) => (
+                    <div key={i} className="border-b border-border pb-3 text-sm last:border-0">
+                        <div className="flex items-center gap-2">
+                            <Badge variant="secondary">[{i + 1}]</Badge>
+                            <a className="font-medium text-primary" href={h.url} target="_blank" rel="noreferrer">{h.title}</a>
+                            <span className="text-xs text-muted-foreground">相似度 {h.score} · {h.type} · {h.locale}</span>
+                        </div>
+                        <p className="mt-1 line-clamp-3 text-muted-foreground">{h.text}</p>
+                    </div>
+                ))}
+            </div>}
+        </div>
     </div>;
 }
 
@@ -2184,15 +2300,69 @@ function AiGenerate({ role, notify }: Json) {
 }
 
 /* ---------- 认证与主壳 ---------- */
+const b64urlToBuf = (s: string) => {
+    const pad = '='.repeat((4 - s.length % 4) % 4);
+    const raw = atob(s.replace(/-/g, '+').replace(/_/g, '/') + pad);
+    return Uint8Array.from(raw, (c) => c.charCodeAt(0)).buffer;
+};
+const bufToB64url = (buf: ArrayBuffer) => {
+    const bytes = new Uint8Array(buf);
+    let bin = '';
+    bytes.forEach((b) => { bin += String.fromCharCode(b); });
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+};
+
 function AuthGate({ onDone, notify }: Json) {
     const [setupRequired, setSetupRequired] = useState<boolean | null>(null);
     const [form, setForm] = useState({ email: '', password: '', displayName: '', setupToken: '' });
     const [mode, setMode] = useState('login');
     const [mfaToken, setMfaToken] = useState('');
     const [mfaCode, setMfaCode] = useState('');
+    const [methods, setMethods] = useState<Json>({});
     useEffect(() => {
         api('/admin-api/v1/auth/status').then((d) => setSetupRequired(d.setupRequired)).catch(() => setSetupRequired(false));
+        api('/admin-api/v1/auth/methods').then(setMethods).catch(() => {});
+        const params = new URLSearchParams(location.search);
+        if (params.get('code') && params.get('state')) {
+            api('/admin-api/v1/auth/oidc/callback', { method: 'POST',
+                body: { code: params.get('code'), state: params.get('state') } })
+                .then((r) => {
+                    localStorage.setItem('cms-token', r.token);
+                    history.replaceState(null, '', location.pathname);
+                    onDone(r.user);
+                })
+                .catch((e: Json) => notify(`OIDC 登录失败：${e.message}`));
+        }
     }, []);
+    const passkeyLogin = async () => {
+        try {
+            const { challengeId, options } = await api(
+                '/admin-api/v1/auth/passkey/login-options',
+                { method: 'POST', body: { email: form.email } });
+            const cred: Json = await navigator.credentials.get({ publicKey: {
+                ...options,
+                challenge: b64urlToBuf(options.challenge),
+                allowCredentials: (options.allowCredentials || []).map((c: Json) => ({
+                    type: 'public-key', id: b64urlToBuf(c.id) })),
+            } });
+            const r = await api('/admin-api/v1/auth/passkey/login', { method: 'POST', body: {
+                challengeId,
+                credential: { id: cred.id, response: {
+                    clientDataJSON: bufToB64url(cred.response.clientDataJSON),
+                    authenticatorData: bufToB64url(cred.response.authenticatorData),
+                    signature: bufToB64url(cred.response.signature),
+                } },
+            } });
+            localStorage.setItem('cms-token', r.token);
+            onDone(r.user);
+        } catch (e: Json) { notify(e.message || 'Passkey 登录取消'); }
+    };
+    const oidcLogin = async () => {
+        try {
+            const r = await api('/admin-api/v1/auth/oidc/login');
+            location.href = r.url;
+        } catch (e: Json) { notify(e.message); }
+    };
     const submit = async () => {
         try {
             if (mode === 'forgot') {
@@ -2250,6 +2420,10 @@ function AuthGate({ onDone, notify }: Json) {
             </>}
             <Btn variant="primary" className="w-full" onClick={submit}>
                 {setupRequired ? '创建 Owner 并进入' : mode === 'mfa' ? '验证并登录' : mode === 'forgot' ? '发送重置' : mode === 'reset' ? '重置密码' : '登录'}</Btn>
+            {!setupRequired && mode === 'login' && <div className="space-y-2">
+                <Btn className="w-full" onClick={passkeyLogin}>使用 Passkey 登录</Btn>
+                {methods.oidc && <Btn className="w-full" onClick={oidcLogin}>使用 OIDC 单点登录</Btn>}
+            </div>}
             {!setupRequired && <div className="flex justify-between text-sm">
                 <Btn variant="ghost" className="text-primary" onClick={() => setMode(mode === 'forgot' ? 'login' : 'forgot')}>
                     {mode === 'forgot' ? '返回登录' : '忘记密码'}</Btn>
@@ -2317,7 +2491,8 @@ export default function Admin(props: Json) {
                 { view: 'api-keys', label: 'API Keys', icon: KeyRound },
                 { view: 'plugins', label: '插件', icon: Puzzle },
                 { view: 'marketplace', label: '插件市场', icon: Store },
-                { view: 'changesets', label: '变更审核', icon: ClipboardCheck }] },
+                { view: 'changesets', label: '变更审核', icon: ClipboardCheck },
+                { view: 'rag', label: '知识检索', icon: BookOpen }] },
             { label: '站点', items: [
                 { view: 'appearance', label: '外观', icon: Palette },
                 { view: 'visibility', label: 'Visibility', icon: Globe },
@@ -2403,6 +2578,7 @@ export default function Admin(props: Json) {
             case 'account': return <Account user={user} notify={notify} />;
             case 'marketplace': return <Marketplace notify={notify} />;
             case 'changesets': return <ChangeSets notify={notify} />;
+            case 'rag': return <Rag notify={notify} />;
             case 'plugins': return <Plugins composition={composition} role={role} notify={notify}
                 refreshComposition={refreshComposition} />;
             case 'ai': return <AiGenerate role={role} notify={notify} />;

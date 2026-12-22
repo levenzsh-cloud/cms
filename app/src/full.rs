@@ -496,7 +496,11 @@ fn public_user(u: &Json) -> Json {
     json!({"id": u["id"], "email": u["email"], "displayName": u["displayName"],
         "role": u["role"], "status": u["status"], "allowedPostTypes": u["allowedPostTypes"],
         "bio": u["bio"], "title": u["title"], "timezone": u["timezone"], "locale": u["locale"],
-        "createdAt": u["createdAt"], "mfaEnabled": u["totpEnabled"].as_bool().unwrap_or(false)})
+        "createdAt": u["createdAt"], "mfaEnabled": u["totpEnabled"].as_bool().unwrap_or(false),
+        "passkeys": u["passkeys"].as_array().cloned().unwrap_or_default().iter()
+            .map(|k| json!({"credId": k["credId"], "name": k["name"],
+                             "createdAt": k["createdAt"], "lastUsedAt": k["lastUsedAt"]}))
+            .collect::<Vec<_>>()})
 }
 
 fn caps_for_role(role: &str) -> Vec<String> {
@@ -1169,6 +1173,259 @@ pub fn apply_changeset(db: &mut Json, cs: &Json) -> Vec<Json> {
     results
 }
 
+
+/* ---- Passkey (WebAuthn ES256) + OIDC ---- */
+
+fn b64url_encode(bytes: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk.len();
+        let v = chunk.iter().fold(0u32, |a, b| (a << 8) | *b as u32) << (8 * (3 - n));
+        for i in 0..=n {
+            out.push(T[(v >> (18 - 6 * i)) as usize & 63] as char);
+        }
+    }
+    out
+}
+fn b64url_decode(s: &str) -> Option<Vec<u8>> {
+    let mut vals = Vec::new();
+    for c in s.trim_end_matches('=').chars() {
+        vals.push(match c {
+            'A'..='Z' => c as u32 - 'A' as u32,
+            'a'..='z' => c as u32 - 'a' as u32 + 26,
+            '0'..='9' => c as u32 - '0' as u32 + 52,
+            '-' => 62, '_' => 63,
+            _ => return None,
+        });
+    }
+    let mut out = Vec::new();
+    for chunk in vals.chunks(4) {
+        let v = chunk.iter().fold(0u32, |a, b| (a << 6) | b) << (6 * (4 - chunk.len()));
+        for i in 0..chunk.len() - 1 {
+            out.push((v >> (16 - 8 * i)) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// 极简 CBOR 解码（WebAuthn attestation 需要的子集）
+#[derive(Debug, Clone)]
+enum Cbor { Int(i64), Bytes(Vec<u8>), Text(String), Array(Vec<Cbor>),
+            Map(Vec<(Cbor, Cbor)>), Bool(bool), Null }
+impl Cbor {
+    fn get(&self, key: i64) -> Option<&Cbor> {
+        if let Cbor::Map(m) = self {
+            m.iter().find(|(k, _)| matches!(k, Cbor::Int(i) if *i == key)).map(|(_, v)| v)
+        } else { None }
+    }
+    fn get_text(&self, key: &str) -> Option<&Cbor> {
+        if let Cbor::Map(m) = self {
+            m.iter().find(|(k, _)| matches!(k, Cbor::Text(t) if t == key)).map(|(_, v)| v)
+        } else { None }
+    }
+    fn as_bytes(&self) -> Option<&[u8]> {
+        if let Cbor::Bytes(b) = self { Some(b) } else { None }
+    }
+}
+fn cbor_parse(data: &[u8], pos: &mut usize) -> Option<Cbor> {
+    let first = *data.get(*pos)?; *pos += 1;
+    let major = first >> 5;
+    let mut arg = (first & 31) as u64;
+    match arg {
+        24 => { arg = *data.get(*pos)? as u64; *pos += 1; }
+        25 => { arg = u16::from_be_bytes(data.get(*pos..*pos + 2)?.try_into().ok()?) as u64; *pos += 2; }
+        26 => { arg = u32::from_be_bytes(data.get(*pos..*pos + 4)?.try_into().ok()?) as u64; *pos += 4; }
+        27 => { arg = u64::from_be_bytes(data.get(*pos..*pos + 8)?.try_into().ok()?); *pos += 8; }
+        31 => return None,
+        _ => {}
+    }
+    match major {
+        0 => Some(Cbor::Int(arg as i64)),
+        1 => Some(Cbor::Int(-1 - arg as i64)),
+        2 => { let b = data.get(*pos..*pos + arg as usize)?.to_vec();
+               *pos += arg as usize; Some(Cbor::Bytes(b)) }
+        3 => { let b = data.get(*pos..*pos + arg as usize)?;
+               *pos += arg as usize;
+               Some(Cbor::Text(String::from_utf8_lossy(b).to_string())) }
+        4 => { let mut items = Vec::new();
+               for _ in 0..arg { items.push(cbor_parse(data, pos)?); }
+               Some(Cbor::Array(items)) }
+        5 => { let mut items = Vec::new();
+               for _ in 0..arg {
+                   let k = cbor_parse(data, pos)?;
+                   let v = cbor_parse(data, pos)?;
+                   items.push((k, v));
+               }
+               Some(Cbor::Map(items)) }
+        7 => Some(match arg { 20 => Cbor::Bool(false), 21 => Cbor::Bool(true),
+                               _ => Cbor::Null }),
+        _ => None,
+    }
+}
+
+fn rp_id() -> String {
+    std::env::var("CMS_RP_ID").unwrap_or_else(|_| "localhost".to_string())
+}
+
+/// 校验 clientDataJSON：type/challenge/origin 与 RP 匹配
+fn check_client_data(client_data: &[u8], expect_type: &str, challenge_b64: &str) -> bool {
+    let Ok(v) = serde_json::from_slice::<Json>(client_data) else { return false };
+    if v["type"] != expect_type || v["challenge"] != challenge_b64 {
+        return false;
+    }
+    let origin = v["origin"].as_str().unwrap_or("");
+    let host = origin.split("://").nth(1).unwrap_or("")
+        .split(['/', ':']).next().unwrap_or("");
+    let rp = rp_id();
+    host == rp || host.ends_with(&format!(".{rp}"))
+}
+
+fn new_challenge(db: &mut Json, purpose: &str, user_id: Json) -> (String, String) {
+    if db["settings"].is_null() { db["settings"] = json!({}); }
+    if !db["settings"]["webauthnChallenges"].is_array() {
+        db["settings"]["webauthnChallenges"] = json!([]);
+    }
+    let id = rand_hex(8);
+    let challenge = b64url_encode(&hex_decode(&rand_hex(32)).unwrap());
+    let list = db["settings"]["webauthnChallenges"].as_array_mut().unwrap();
+    list.retain(|c| c["expiresAt"].as_i64().unwrap_or(0) > now());
+    list.push(json!({"id": id, "challenge": challenge, "purpose": purpose,
+                     "userId": user_id, "expiresAt": now() + 300}));
+    (id, challenge)
+}
+fn take_challenge(db: &mut Json, id: &str, purpose: &str) -> Option<Json> {
+    let list = db["settings"]["webauthnChallenges"].as_array_mut()?;
+    let idx = list.iter().position(|c| c["id"] == id && c["purpose"] == purpose
+        && c["expiresAt"].as_i64().unwrap_or(0) > now())?;
+    Some(list.remove(idx))
+}
+
+fn make_session(db: &mut Json, user: &Json) -> Json {
+    let token = rand_hex(32);
+    if !db["sessions"].is_array() { db["sessions"] = json!([]); }
+    db["sessions"].as_array_mut().unwrap().push(json!({
+        "tokenHash": sha256_hex(&token), "userId": user["id"],
+        "createdAt": now(), "expiresAt": now() + 7 * 86400}));
+    json!({"token": token, "user": public_user(user)})
+}
+
+fn urlencode(s: &str) -> String {
+    s.bytes().map(|b| match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' =>
+            (b as char).to_string(),
+        _ => format!("%{b:02X}"),
+    }).collect()
+}
+fn oidc_config() -> Option<(String, String, String, String)> {
+    let issuer = std::env::var("CMS_OIDC_ISSUER").ok()?;
+    let client_id = std::env::var("CMS_OIDC_CLIENT_ID").ok()?;
+    let secret = std::env::var("CMS_OIDC_CLIENT_SECRET").unwrap_or_default();
+    let redirect = std::env::var("CMS_OIDC_REDIRECT_URI")
+        .unwrap_or_else(|_| "http://localhost:8000/admin".to_string());
+    Some((issuer.trim_end_matches('/').to_string(), client_id, secret, redirect))
+}
+
+
+/* ---- RAG 内容检索 ---- */
+
+/// 本地哈希嵌入（无 AI 服务商时的兜底）：字符 bigram 特征哈希，256 维
+pub fn local_embed(text: &str) -> Vec<f64> {
+    let mut v = vec![0f64; 256];
+    let chars: Vec<char> = text.to_lowercase().chars()
+        .filter(|c| !c.is_whitespace()).collect();
+    for w in chars.windows(2) {
+        let s: String = w.iter().collect();
+        let h = u64::from_str_radix(&sha256_hex(&s)[..8], 16).unwrap_or(0);
+        v[(h % 256) as usize] += 1.0;
+        v[((h >> 8) % 256) as usize] += 0.5;
+    }
+    for c in &chars {
+        let h = u64::from_str_radix(&sha256_hex(&c.to_string())[..8], 16).unwrap_or(0);
+        v[(h % 256) as usize] += 0.3;
+    }
+    let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if norm > 0.0 { for x in &mut v { *x /= norm; } }
+    v
+}
+
+fn cosine(a: &[f64], b: &[f64]) -> f64 {
+    if a.len() != b.len() || a.is_empty() { return 0.0; }
+    let dot: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    let na = a.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let nb = b.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if na == 0.0 || nb == 0.0 { 0.0 } else { dot / (na * nb) }
+}
+
+fn strip_tags(html: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => { in_tag = false; out.push(' '); }
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn chunk_text(text: &str, size: usize) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= size {
+        return if text.trim().is_empty() { vec![] } else { vec![text.to_string()] };
+    }
+    let mut chunks = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let end = (i + size).min(chars.len());
+        chunks.push(chars[i..end].iter().collect::<String>());
+        if end == chars.len() { break; }
+        i = end - 80; // 重叠
+    }
+    chunks
+}
+
+/// 收集已发布条目的可索引文本块
+fn rag_chunks(db: &Json) -> Vec<Json> {
+    let mut out = Vec::new();
+    for e in arr(db, "entries") {
+        if e["status"] != "published" { continue; }
+        let data = &e["publishedData"];
+        let title = data["title"].as_str().unwrap_or("");
+        let body = strip_tags(data["body"].as_str().unwrap_or(""));
+        let excerpt = data["excerpt"].as_str().unwrap_or("");
+        let faq: Vec<String> = data["seo"]["faq"].as_array().cloned().unwrap_or_default()
+            .iter().map(|f| format!("{} {}", f["q"].as_str().unwrap_or(""),
+                                     f["a"].as_str().unwrap_or(""))).collect();
+        let full = format!("{title}。{excerpt} {body} {}", faq.join(" "));
+        for (i, chunk) in chunk_text(&full, 600).into_iter().enumerate() {
+            out.push(json!({"entryId": e["id"], "type": e["postType"],
+                "slug": e["slug"], "locale": e["locale"], "title": title,
+                "chunk": i, "text": chunk}));
+        }
+    }
+    out
+}
+
+pub fn rag_search(db: &Json, query_vec: &[f64], top_k: usize) -> Vec<Json> {
+    let mut scored: Vec<(f64, Json)> = db["ragIndex"]["items"].as_array().cloned()
+        .unwrap_or_default().into_iter().map(|item| {
+            let vec: Vec<f64> = item["vector"].as_array().cloned().unwrap_or_default()
+                .iter().filter_map(|v| v.as_f64()).collect();
+            (cosine(query_vec, &vec), item)
+        }).filter(|(s, _)| *s > 0.05).collect();
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    scored.into_iter().take(top_k).map(|(score, item)| json!({
+        "score": (score * 1000.0).round() / 1000.0,
+        "entryId": item["entryId"], "type": item["type"], "slug": item["slug"],
+        "locale": item["locale"], "title": item["title"], "text": item["text"],
+        "url": format!("/{}/{}", item["type"].as_str().unwrap_or(""),
+                       item["slug"].as_str().unwrap_or("")),
+    })).collect()
+}
+
 /// 任务队列：持久化在 db.jobs，后台线程周期处理（webhook 重试等）。
 pub fn enqueue_job(db: &mut Json, kind: &str, payload: Json, run_at: i64) {
     if db["jobs"].is_null() { db["jobs"] = json!([]); }
@@ -1808,6 +2065,327 @@ async fn admin(
             audit(&mut db, &format!("user:{email}"), "auth.setup", "organization", "创建 owner");
             return created(json!({"token": token, "user": public_user(&user)}));
         }
+        ("GET", [p, s]) if p == "auth" && s == "methods" => {
+            return ok(json!({"password": true, "passkey": true,
+                             "oidc": oidc_config().is_some()}));
+        }
+        ("POST", [p, s, t]) if p == "auth" && s == "passkey" && t == "register-options" => {
+            let Some(user) = &auth.user else {
+                return fail(401, "unauthorized", "请先登录");
+            };
+            if user["id"].as_i64() == Some(0) {
+                return fail(403, "forbidden", "演示用户不能注册 Passkey，请用真实账号登录");
+            }
+            let mut db = cms.db.lock().unwrap();
+            ensure_db(&mut db);
+            let (cid, challenge) = new_challenge(&mut db, "register", user["id"].clone());
+            let existing: Vec<Json> = arr(&db, "users").into_iter()
+                .find(|u| u["id"] == user["id"])
+                .and_then(|u| u["passkeys"].as_array().cloned()).unwrap_or_default()
+                .iter().map(|k| json!({"type": "public-key", "id": k["credId"]})).collect();
+            return ok(json!({"challengeId": cid, "options": {
+                "challenge": challenge,
+                "rp": {"id": rp_id(), "name": "Lumen CMS"},
+                "user": {"id": b64url_encode(user["id"].to_string().as_bytes()),
+                         "name": user["email"], "displayName": user["displayName"]},
+                "pubKeyCredParams": [{"type": "public-key", "alg": -7}],
+                "authenticatorSelection": {"residentKey": "preferred",
+                                           "userVerification": "preferred"},
+                "attestation": "none", "excludeCredentials": existing,
+                "timeout": 120000}}));
+        }
+        ("POST", [p, s, t]) if p == "auth" && s == "passkey" && t == "register" => {
+            let Some(user) = &auth.user else {
+                return fail(401, "unauthorized", "请先登录");
+            };
+            let mut db = cms.db.lock().unwrap();
+            ensure_db(&mut db);
+            let Some(ch) = take_challenge(&mut db,
+                body["challengeId"].as_str().unwrap_or(""), "register") else {
+                return fail(400, "bad_challenge", "挑战已过期，请重试");
+            };
+            if ch["userId"] != user["id"] {
+                return fail(403, "forbidden", "挑战与当前用户不匹配");
+            }
+            let cred = &body["credential"];
+            let client_data = b64url_decode(
+                cred["response"]["clientDataJSON"].as_str().unwrap_or(""))
+                .unwrap_or_default();
+            if !check_client_data(&client_data, "webauthn.create",
+                                  ch["challenge"].as_str().unwrap_or("")) {
+                return fail(400, "bad_client_data", "clientData 校验失败");
+            }
+            let att = b64url_decode(
+                cred["response"]["attestationObject"].as_str().unwrap_or(""))
+                .unwrap_or_default();
+            let mut pos = 0;
+            let Some(parsed) = cbor_parse(&att, &mut pos) else {
+                return fail(400, "bad_attestation", "attestation 解析失败");
+            };
+            let Some(auth_data) = parsed.get_text("authData")
+                .and_then(|v| v.as_bytes()).map(|b| b.to_vec()) else {
+                return fail(400, "bad_attestation", "缺少 authData");
+            };
+            if auth_data.len() < 55 {
+                return fail(400, "bad_attestation", "authData 过短");
+            }
+            // rpIdHash 校验
+            let expect_hash = hex_decode(&sha256_hex(&rp_id())).unwrap();
+            if auth_data[..32] != expect_hash[..] {
+                return fail(400, "bad_rp", "rpIdHash 不匹配");
+            }
+            let flags = auth_data[32];
+            if flags & 0x01 == 0 || flags & 0x40 == 0 {
+                return fail(400, "bad_flags", "缺少 UP/AT 标志");
+            }
+            let cred_len = u16::from_be_bytes([auth_data[53], auth_data[54]]) as usize;
+            if auth_data.len() < 55 + cred_len {
+                return fail(400, "bad_attestation", "credentialId 截断");
+            }
+            let cred_id = b64url_encode(&auth_data[55..55 + cred_len]);
+            let mut kpos = 55 + cred_len;
+            let Some(cose) = cbor_parse(&auth_data, &mut kpos) else {
+                return fail(400, "bad_attestation", "COSE 公钥解析失败");
+            };
+            // ES256: kty=2, alg=-7, crv=1, x=-2, y=-3
+            let (Some(x), Some(y)) = (cose.get(-2).and_then(|v| v.as_bytes()),
+                                      cose.get(-3).and_then(|v| v.as_bytes())) else {
+                return fail(400, "unsupported_key", "仅支持 ES256 Passkey");
+            };
+            if x.len() != 32 || y.len() != 32 {
+                return fail(400, "unsupported_key", "公钥坐标长度不正确");
+            }
+            let sign_count = u32::from_be_bytes(
+                auth_data[33..37].try_into().unwrap()) as i64;
+            let name = body["name"].as_str().unwrap_or("Passkey").to_string();
+            let uid = user["id"].clone();
+            if let Some(stored) = db["users"].as_array_mut().unwrap()
+                .iter_mut().find(|u| u["id"] == uid)
+            {
+                if !stored["passkeys"].is_array() { stored["passkeys"] = json!([]); }
+                let list = stored["passkeys"].as_array_mut().unwrap();
+                list.retain(|k| k["credId"] != cred_id);
+                list.push(json!({"credId": cred_id, "x": hex_encode(x),
+                    "y": hex_encode(y), "signCount": sign_count,
+                    "name": name, "createdAt": now()}));
+            }
+            audit(&mut db, &auth.actor, "auth.passkey.register", "passkey", &name);
+            return ok(json!({"ok": true, "credId": cred_id}));
+        }
+        ("POST", [p, s, t]) if p == "auth" && s == "passkey" && t == "login-options" => {
+            let mut db = cms.db.lock().unwrap();
+            ensure_db(&mut db);
+            let email = body["email"].as_str().unwrap_or("");
+            let allow: Vec<Json> = arr(&db, "users").into_iter()
+                .find(|u| u["email"] == email && u["status"] == "active")
+                .and_then(|u| u["passkeys"].as_array().cloned()).unwrap_or_default()
+                .iter().map(|k| json!({"type": "public-key", "id": k["credId"]})).collect();
+            let (cid, challenge) = new_challenge(&mut db, "login", Json::Null);
+            return ok(json!({"challengeId": cid, "options": {
+                "challenge": challenge, "rpId": rp_id(),
+                "allowCredentials": allow, "userVerification": "preferred",
+                "timeout": 120000}}));
+        }
+        ("POST", [p, s, t]) if p == "auth" && s == "passkey" && t == "login" => {
+            let mut db = cms.db.lock().unwrap();
+            ensure_db(&mut db);
+            let Some(ch) = take_challenge(&mut db,
+                body["challengeId"].as_str().unwrap_or(""), "login") else {
+                return fail(400, "bad_challenge", "挑战已过期，请重试");
+            };
+            let cred = &body["credential"];
+            let cred_id = cred["id"].as_str().unwrap_or("").to_string();
+            let client_data = b64url_decode(
+                cred["response"]["clientDataJSON"].as_str().unwrap_or(""))
+                .unwrap_or_default();
+            if !check_client_data(&client_data, "webauthn.get",
+                                  ch["challenge"].as_str().unwrap_or("")) {
+                return fail(400, "bad_client_data", "clientData 校验失败");
+            }
+            let auth_data = b64url_decode(
+                cred["response"]["authenticatorData"].as_str().unwrap_or(""))
+                .unwrap_or_default();
+            let signature = b64url_decode(
+                cred["response"]["signature"].as_str().unwrap_or(""))
+                .unwrap_or_default();
+            if auth_data.len() < 37 {
+                return fail(400, "bad_assertion", "authenticatorData 过短");
+            }
+            let expect_hash = hex_decode(&sha256_hex(&rp_id())).unwrap();
+            if auth_data[..32] != expect_hash[..] || auth_data[32] & 0x01 == 0 {
+                return fail(400, "bad_assertion", "rpIdHash/UP 校验失败");
+            }
+            // 按 credId 找用户与公钥
+            let found = arr(&db, "users").into_iter()
+                .filter(|u| u["status"] == "active")
+                .find_map(|u| {
+                    u["passkeys"].as_array().cloned().unwrap_or_default().into_iter()
+                        .find(|k| k["credId"] == cred_id)
+                        .map(|k| (u.clone(), k))
+                });
+            let Some((user, key)) = found else {
+                return fail(401, "unknown_credential", "该 Passkey 未注册");
+            };
+            let mut pubkey = vec![0x04u8];
+            pubkey.extend(hex_decode(key["x"].as_str().unwrap_or("")).unwrap_or_default());
+            pubkey.extend(hex_decode(key["y"].as_str().unwrap_or("")).unwrap_or_default());
+            let client_hash = hex_decode(
+                &sha256_hex(std::str::from_utf8(&client_data).unwrap_or(""))).unwrap();
+            let mut signed = auth_data.clone();
+            signed.extend(client_hash);
+            let verified = ring::signature::UnparsedPublicKey::new(
+                &ring::signature::ECDSA_P256_SHA256_ASN1, &pubkey)
+                .verify(&signed, &signature).is_ok();
+            if !verified {
+                audit(&mut db, &format!("user:{}", user["email"]),
+                      "auth.passkey.failed", "session", "");
+                return fail(401, "bad_signature", "Passkey 签名验证失败");
+            }
+            // signCount 防克隆（两者都为 0 时跳过，平台型 Passkey 常见）
+            let new_count = u32::from_be_bytes(
+                auth_data[33..37].try_into().unwrap()) as i64;
+            let old_count = key["signCount"].as_i64().unwrap_or(0);
+            if new_count != 0 && old_count != 0 && new_count <= old_count {
+                return fail(401, "cloned_authenticator", "签名计数异常，可能存在克隆凭据");
+            }
+            if let Some(stored) = db["users"].as_array_mut().unwrap()
+                .iter_mut().find(|u| u["id"] == user["id"])
+            {
+                if let Some(k) = stored["passkeys"].as_array_mut()
+                    .and_then(|l| l.iter_mut().find(|k| k["credId"] == cred_id))
+                {
+                    k["signCount"] = json!(new_count);
+                    k["lastUsedAt"] = json!(now());
+                }
+            }
+            audit(&mut db, &format!("user:{}", user["email"]),
+                  "auth.passkey.login", "session", "");
+            return ok(make_session(&mut db, &user));
+        }
+        ("GET", [p, s, t]) if p == "auth" && s == "oidc" && t == "login" => {
+            let Some((issuer, client_id, _secret, redirect)) = oidc_config() else {
+                return fail(404, "oidc_disabled", "OIDC 未配置（CMS_OIDC_*）");
+            };
+            let disc: Json = match reqwest::get(
+                format!("{issuer}/.well-known/openid-configuration")).await {
+                Ok(r) => r.json().await.unwrap_or(json!({})),
+                Err(e) => return fail(502, "oidc_discovery", &e.to_string()),
+            };
+            let auth_ep = disc["authorization_endpoint"].as_str().unwrap_or("").to_string();
+            if auth_ep.is_empty() {
+                return fail(502, "oidc_discovery", "发现文档缺少 authorization_endpoint");
+            }
+            let state = rand_hex(16);
+            let nonce = rand_hex(16);
+            let verifier = b64url_encode(&hex_decode(&rand_hex(32)).unwrap());
+            let challenge = b64url_encode(
+                &hex_decode(&sha256_hex(&verifier)).unwrap());
+            {
+                let mut db = cms.db.lock().unwrap();
+                ensure_db(&mut db);
+                if db["settings"].is_null() { db["settings"] = json!({}); }
+                if !db["settings"]["oidcStates"].is_array() {
+                    db["settings"]["oidcStates"] = json!([]);
+                }
+                let list = db["settings"]["oidcStates"].as_array_mut().unwrap();
+                list.retain(|c| c["expiresAt"].as_i64().unwrap_or(0) > now());
+                list.push(json!({"state": state, "nonce": nonce,
+                    "verifier": verifier, "expiresAt": now() + 600}));
+            }
+            let url = format!("{auth_ep}?response_type=code&client_id={client_id}&redirect_uri={}&scope=openid%20email%20profile&state={state}&nonce={nonce}&code_challenge={challenge}&code_challenge_method=S256", urlencode(&redirect));
+            return ok(json!({"url": url}));
+        }
+        ("POST", [p, s, t]) if p == "auth" && s == "oidc" && t == "callback" => {
+            let Some((issuer, client_id, secret, redirect)) = oidc_config() else {
+                return fail(404, "oidc_disabled", "OIDC 未配置");
+            };
+            let code = body["code"].as_str().unwrap_or("").to_string();
+            let state = body["state"].as_str().unwrap_or("").to_string();
+            let saved = {
+                let mut db = cms.db.lock().unwrap();
+                ensure_db(&mut db);
+                let list = db["settings"]["oidcStates"].as_array_mut()
+                    .map(|l| l.clone()).unwrap_or_default();
+                let found = list.iter().find(|c| c["state"] == state
+                    && c["expiresAt"].as_i64().unwrap_or(0) > now()).cloned();
+                if let Some(l) = db["settings"]["oidcStates"].as_array_mut() {
+                    l.retain(|c| c["state"] != state);
+                }
+                found
+            };
+            let Some(saved) = saved else {
+                return fail(400, "bad_state", "state 无效或已过期");
+            };
+            let disc: Json = match reqwest::get(
+                format!("{issuer}/.well-known/openid-configuration")).await {
+                Ok(r) => r.json().await.unwrap_or(json!({})),
+                Err(e) => return fail(502, "oidc_discovery", &e.to_string()),
+            };
+            let token_ep = disc["token_endpoint"].as_str().unwrap_or("").to_string();
+            let jwks_uri = disc["jwks_uri"].as_str().unwrap_or("").to_string();
+            let client = reqwest::Client::new();
+            let mut form = vec![
+                ("grant_type", "authorization_code".to_string()),
+                ("code", code), ("redirect_uri", redirect),
+                ("client_id", client_id.clone()),
+                ("code_verifier", saved["verifier"].as_str().unwrap_or("").to_string()),
+            ];
+            if !secret.is_empty() {
+                form.push(("client_secret", secret));
+            }
+            let tokens: Json = match client.post(&token_ep).form(&form).send().await {
+                Ok(r) => r.json().await.unwrap_or(json!({})),
+                Err(e) => return fail(502, "oidc_token", &e.to_string()),
+            };
+            let id_token = tokens["id_token"].as_str().unwrap_or("").to_string();
+            if id_token.is_empty() {
+                return fail(401, "oidc_token", "令牌交换失败");
+            }
+            // 验 id_token（RS256 + JWKS）
+            let parts: Vec<&str> = id_token.split('.').collect();
+            if parts.len() != 3 {
+                return fail(401, "bad_id_token", "id_token 格式错误");
+            }
+            let header: Json = b64url_decode(parts[0])
+                .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(json!({}));
+            let claims: Json = b64url_decode(parts[1])
+                .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(json!({}));
+            let jwks: Json = match reqwest::get(&jwks_uri).await {
+                Ok(r) => r.json().await.unwrap_or(json!({})),
+                Err(e) => return fail(502, "oidc_jwks", &e.to_string()),
+            };
+            let jwk = jwks["keys"].as_array().cloned().unwrap_or_default().into_iter()
+                .find(|k| k["kid"] == header["kid"] && k["kty"] == "RSA");
+            let Some(jwk) = jwk else {
+                return fail(401, "bad_id_token", "找不到匹配的 JWKS 密钥");
+            };
+            let n = b64url_decode(jwk["n"].as_str().unwrap_or("")).unwrap_or_default();
+            let e = b64url_decode(jwk["e"].as_str().unwrap_or("")).unwrap_or_default();
+            let sig = b64url_decode(parts[2]).unwrap_or_default();
+            let signing_input = format!("{}.{}", parts[0], parts[1]);
+            let verified = ring::signature::RsaPublicKeyComponents { n: &n, e: &e }
+                .verify(&ring::signature::RSA_PKCS1_2048_8192_SHA256,
+                        signing_input.as_bytes(), &sig).is_ok();
+            if !verified
+                || claims["iss"].as_str().unwrap_or("").trim_end_matches('/') != issuer
+                || claims["aud"] != client_id
+                || claims["exp"].as_i64().unwrap_or(0) <= now()
+                || claims["nonce"] != saved["nonce"]
+            {
+                return fail(401, "bad_id_token", "id_token 校验失败");
+            }
+            let email = claims["email"].as_str().unwrap_or("").to_string();
+            let mut db = cms.db.lock().unwrap();
+            ensure_db(&mut db);
+            let user = arr(&db, "users").into_iter()
+                .find(|u| u["email"] == email && u["status"] == "active");
+            let Some(user) = user else {
+                return fail(403, "no_account",
+                    "该邮箱没有本站账号，请先由管理员邀请");
+            };
+            audit(&mut db, &format!("user:{email}"), "auth.oidc.login", "session", &issuer);
+            return ok(make_session(&mut db, &user));
+        }
         ("POST", [p, s]) if p == "auth" && s == "login" => {
             let mut db = cms.db.lock().unwrap();
             ensure_db(&mut db);
@@ -2174,6 +2752,109 @@ async fn admin(
             }
             audit(&mut db, &auth.actor, "plugin.settings", id, "");
             return ok(json!({"plugin": id, "values": db["kv"][id]["settings"]}));
+        }
+        ("GET", [p, s2]) if p == "rag" && s2 == "status" => {
+            let db = cms.db.lock().unwrap();
+            return ok(json!({
+                "indexed": db["ragIndex"]["items"].as_array().map(|a| a.len()).unwrap_or(0),
+                "model": db["ragIndex"]["model"],
+                "indexedAt": db["ragIndex"]["indexedAt"],
+            }));
+        }
+        ("POST", [p, s2]) if p == "rag" && s2 == "reindex" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let (chunks, provider) = {
+                let db = cms.db.lock().unwrap();
+                (rag_chunks(&db), crate::ai::active_provider(&db, body["providerId"].as_str()))
+            };
+            let embed_model = std::env::var("AI_EMBED_MODEL")
+                .unwrap_or_else(|_| "text-embedding-3-small".to_string());
+            let (vectors, model_name) = match &provider {
+                Some(p) if p["type"] != "anthropic" => {
+                    let texts: Vec<String> = chunks.iter()
+                        .map(|c| c["text"].as_str().unwrap_or("").to_string()).collect();
+                    let mut all = Vec::new();
+                    let mut failed = None;
+                    for batch in texts.chunks(32) {
+                        match crate::ai::embed(p, batch, &embed_model).await {
+                            Ok(v) => all.extend(v),
+                            Err(e) => { failed = Some(e); break; }
+                        }
+                    }
+                    match failed {
+                        None if all.len() == texts.len() => (all, embed_model.clone()),
+                        _ => (texts.iter().map(|t| local_embed(t)).collect(),
+                              "local-hash".to_string()),
+                    }
+                }
+                _ => (chunks.iter()
+                          .map(|c| local_embed(c["text"].as_str().unwrap_or("")))
+                          .collect(), "local-hash".to_string()),
+            };
+            let items: Vec<Json> = chunks.into_iter().zip(vectors).map(|(mut c, v)| {
+                c["vector"] = json!(v);
+                c
+            }).collect();
+            let count = items.len();
+            {
+                let mut db = cms.db.lock().unwrap();
+                db["ragIndex"] = json!({"model": model_name, "indexedAt": now(),
+                                        "items": items});
+                audit(&mut db, &auth.actor, "rag.reindex", "rag",
+                      &format!("{count} chunks, {model_name}"));
+            }
+            cms.save();
+            return ok(json!({"ok": true, "indexed": count, "model": model_name}));
+        }
+        ("POST", [p, s2]) if p == "rag" && (s2 == "search" || s2 == "ask") => {
+            let query = body["query"].as_str().unwrap_or("").trim().to_string();
+            if query.is_empty() {
+                return fail(400, "validation", "query 不能为空");
+            }
+            let top_k = body["topK"].as_u64().unwrap_or(5).min(20) as usize;
+            let (model, provider) = {
+                let db = cms.db.lock().unwrap();
+                (db["ragIndex"]["model"].as_str().unwrap_or("local-hash").to_string(),
+                 crate::ai::active_provider(&db, body["providerId"].as_str()))
+            };
+            let query_vec = if model != "local-hash" {
+                match &provider {
+                    Some(p) => crate::ai::embed(p, &[query.clone()], &model).await
+                        .ok().and_then(|v| v.into_iter().next())
+                        .unwrap_or_else(|| local_embed(&query)),
+                    None => local_embed(&query),
+                }
+            } else {
+                local_embed(&query)
+            };
+            let hits = {
+                let db = cms.db.lock().unwrap();
+                rag_search(&db, &query_vec, top_k)
+            };
+            if s2 == "search" {
+                return ok(json!({"hits": hits, "model": model}));
+            }
+            // ask：检索 + 生成带引用的回答
+            let context: Vec<String> = hits.iter().enumerate().map(|(i, h)| {
+                format!("[{}] 《{}》{}", i + 1, h["title"].as_str().unwrap_or(""),
+                        h["text"].as_str().unwrap_or(""))
+            }).collect();
+            let (answer, source) = match &provider {
+                Some(p) if !hits.is_empty() => {
+                    let messages = json!([
+                        {"role": "system", "content": "你是站点知识助手。只根据提供的资料回答，引用用 [n] 标注来源；资料不足时明确说明。"},
+                        {"role": "user", "content": format!("资料：\n{}\n\n问题：{query}",
+                            context.join("\n\n"))},
+                    ]);
+                    match crate::ai::chat(p, &messages).await {
+                        Ok(r) => (r.text, "llm"),
+                        Err(_) => (format!("根据站内资料：{}", context.join(" ")), "extractive"),
+                    }
+                }
+                _ if hits.is_empty() => ("站内资料中没有找到相关内容。".to_string(), "extractive"),
+                _ => (format!("根据站内资料：{}", context.join(" ")), "extractive"),
+            };
+            return ok(json!({"answer": answer, "source": source, "hits": hits}));
         }
         ("GET", [p]) if p == "changesets" => {
             let db = cms.db.lock().unwrap();

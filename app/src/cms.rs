@@ -283,6 +283,23 @@ Ok(out)
 })
 }));
 let db = db1.clone();
+ctx.register_tool("content.search", "read", "content:read", "语义检索已发布内容（RAG）",
+Arc::new(move |params, _actor| {
+let db = db.clone();
+Box::pin(async move {
+let query = params["query"].as_str().unwrap_or("");
+let top_k = params["topK"].as_u64().unwrap_or(5).min(20) as usize;
+let guard = db.lock().unwrap();
+let model = guard["ragIndex"]["model"].as_str().unwrap_or("local-hash");
+if model != "local-hash" {
+// 索引由外部 embedding 模型构建时，工具侧无向量化能力则提示走后台检索
+return Ok(json!({"hits": [], "note": "索引使用外部 embedding 模型，请通过后台知识检索查询，或重建为本地索引"}));
+}
+let hits = crate::full::rag_search(&guard, &crate::full::local_embed(query), top_k);
+Ok(json!({"hits": hits}))
+})
+}));
+let db = db1.clone();
 ctx.register_tool("product.list", "read", "content:read", "产品列表",
 Arc::new(move |_params, _actor| {
 let db = db.clone();
