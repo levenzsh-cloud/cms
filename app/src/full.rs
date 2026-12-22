@@ -1083,6 +1083,92 @@ fn verify_package(public_key_hex: &str, signature_hex: &str, manifest: &Json, co
         .verify(&package_bytes(manifest, code), &sig).is_ok()
 }
 
+
+/* ---- ChangeSet 审核流 ---- */
+
+pub fn changeset_review_enabled(db: &Json) -> bool {
+    db["settings"]["changeSetReview"].as_bool().unwrap_or(false)
+}
+
+/// 工具写入拦截：开启审核时把操作记为待审 ChangeSet，返回给调用方的结果
+pub fn queue_changeset(db: &mut Json, actor: &str, op: Json) -> Json {
+    if !db["changeSets"].is_array() { db["changeSets"] = json!([]); }
+    let id = format!("cs-{}", rand_hex(4));
+    let title = match op["kind"].as_str() {
+        Some("create") => format!("新建{}「{}」",
+            op["type"].as_str().unwrap_or("条目"), op["title"].as_str().unwrap_or("")),
+        Some("update") => format!("更新条目 #{}", op["entryId"]),
+        Some("publish") => format!("发布条目 #{}", op["entryId"]),
+        _ => "内容变更".to_string(),
+    };
+    let cs = json!({"id": id, "title": title, "actor": actor, "status": "pending",
+        "ops": [op], "createdAt": now(), "reviewedBy": null, "reviewedAt": null,
+        "reviewNote": null});
+    db["changeSets"].as_array_mut().unwrap().push(cs);
+    audit(db, actor, "changeset.create", &id, &title);
+    json!({"changeSet": id, "status": "pending_review",
+           "note": "已进入变更审核队列，批准后生效"})
+}
+
+/// 批准后应用 ops（与工具直写相同的条目语义）
+pub fn apply_changeset(db: &mut Json, cs: &Json) -> Vec<Json> {
+    let mut results = Vec::new();
+    for op in cs["ops"].as_array().cloned().unwrap_or_default() {
+        match op["kind"].as_str() {
+            Some("create") => {
+                let id = db["nextId"].as_i64().unwrap_or(1000);
+                db["nextId"] = json!(id + 1);
+                let mut data = json!({"title": op["title"], "body": op["body"]});
+                if let Some(obj) = op["data"].as_object() {
+                    for (k, v) in obj { data[k] = v.clone(); }
+                }
+                let entry = json!({
+                    "id": id, "siteSlug": "default",
+                    "postType": op["type"].as_str().unwrap_or("article"),
+                    "slug": slugify(op["title"].as_str().unwrap_or("")),
+                    "locale": "zh-CN", "status": "draft",
+                    "draftData": data, "publishedData": null, "version": 1,
+                    "authorId": null, "createdAt": now(), "updatedAt": now(),
+                    "publishedAt": null, "scheduledAt": null, "unpublishAt": null,
+                    "trashedAt": null, "versions": []});
+                db["entries"].as_array_mut().unwrap().push(entry);
+                results.push(json!({"kind": "create", "entryId": id}));
+            }
+            Some("update") => {
+                let id = op["entryId"].as_i64();
+                if let Some(entry) = db["entries"].as_array_mut().unwrap()
+                    .iter_mut().find(|e| e["id"].as_i64() == id)
+                {
+                    if let Some(patch) = op["patch"].as_object() {
+                        for (k, v) in patch { entry["draftData"][k] = v.clone(); }
+                    }
+                    entry["version"] = json!(entry["version"].as_i64().unwrap_or(1) + 1);
+                    entry["updatedAt"] = json!(now());
+                    results.push(json!({"kind": "update", "entryId": id}));
+                } else {
+                    results.push(json!({"kind": "update", "entryId": id, "error": "条目不存在"}));
+                }
+            }
+            Some("publish") => {
+                let id = op["entryId"].as_i64();
+                if let Some(entry) = db["entries"].as_array_mut().unwrap()
+                    .iter_mut().find(|e| e["id"].as_i64() == id)
+                {
+                    entry["status"] = json!("published");
+                    entry["publishedData"] = entry["draftData"].clone();
+                    entry["publishedAt"] = json!(now());
+                    entry["version"] = json!(entry["version"].as_i64().unwrap_or(1) + 1);
+                    results.push(json!({"kind": "publish", "entryId": id}));
+                } else {
+                    results.push(json!({"kind": "publish", "entryId": id, "error": "条目不存在"}));
+                }
+            }
+            _ => results.push(json!({"error": "未知操作"})),
+        }
+    }
+    results
+}
+
 /// 任务队列：持久化在 db.jobs，后台线程周期处理（webhook 重试等）。
 pub fn enqueue_job(db: &mut Json, kind: &str, payload: Json, run_at: i64) {
     if db["jobs"].is_null() { db["jobs"] = json!([]); }
@@ -2088,6 +2174,49 @@ async fn admin(
             }
             audit(&mut db, &auth.actor, "plugin.settings", id, "");
             return ok(json!({"plugin": id, "values": db["kv"][id]["settings"]}));
+        }
+        ("GET", [p]) if p == "changesets" => {
+            let db = cms.db.lock().unwrap();
+            let mut items = db["changeSets"].as_array().cloned().unwrap_or_default();
+            items.reverse();
+            return ok(json!({"items": items,
+                "reviewEnabled": changeset_review_enabled(&db)}));
+        }
+        ("POST", [p, s2]) if p == "changesets" && s2 == "toggle" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            if db["settings"].is_null() { db["settings"] = json!({}); }
+            db["settings"]["changeSetReview"] = json!(body["enabled"].as_bool().unwrap_or(false));
+            audit(&mut db, &auth.actor, "changeset.toggle", "",
+                  if body["enabled"].as_bool() == Some(true) { "on" } else { "off" });
+            return ok(json!({"reviewEnabled": changeset_review_enabled(&db)}));
+        }
+        ("POST", [p, id, s2]) if p == "changesets" && (s2 == "approve" || s2 == "reject") => {
+            if let Err(r) = auth.require("content:publish") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            let idx = db["changeSets"].as_array().cloned().unwrap_or_default()
+                .iter().position(|c| c["id"] == *id);
+            let Some(idx) = idx else {
+                return fail(404, "not_found", "ChangeSet 不存在");
+            };
+            if db["changeSets"][idx]["status"] != "pending" {
+                return fail(409, "conflict", "该 ChangeSet 已审核");
+            }
+            let cs = db["changeSets"][idx].clone();
+            let results = if s2 == "approve" {
+                apply_changeset(&mut db, &cs)
+            } else { Vec::new() };
+            let rec = &mut db["changeSets"][idx];
+            rec["status"] = json!(if s2 == "approve" { "approved" } else { "rejected" });
+            rec["reviewedBy"] = json!(auth.actor);
+            rec["reviewedAt"] = json!(now());
+            rec["reviewNote"] = body["note"].clone();
+            rec["results"] = json!(results);
+            audit(&mut db, &auth.actor,
+                  if s2 == "approve" { "changeset.approve" } else { "changeset.reject" },
+                  id, &cs["title"].as_str().unwrap_or("").to_string());
+            return ok(json!({"ok": true, "status": db["changeSets"][idx]["status"],
+                             "results": results}));
         }
         ("GET", [p, s2]) if p == "marketplace" && s2 == "catalog" => {
             let db = cms.db.lock().unwrap();

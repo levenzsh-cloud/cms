@@ -155,9 +155,20 @@ Ok(db.lock().unwrap()["entries"].as_array().cloned().unwrap_or_default()
 }));
 let (db, save, kernel) = (db1.clone(), save1.clone(), kernel1.clone());
 ctx.register_tool("content.create", "write", "content:write", "创建条目（草稿）",
-Arc::new(move |params, _actor| {
+Arc::new(move |params, actor| {
 let (db, save, kernel) = (db.clone(), save.clone(), kernel.clone());
 Box::pin(async move {
+if crate::full::changeset_review_enabled(&db.lock().unwrap()) {
+let out = {
+let mut guard = db.lock().unwrap();
+crate::full::queue_changeset(&mut guard, &actor.label, json!({
+"kind": "create", "type": params["type"].as_str().unwrap_or("article"),
+"title": params["title"].as_str().unwrap_or("未命名"),
+"body": params["body"].as_str().unwrap_or(""), "data": params["data"]}))
+};
+save();
+return Ok(out);
+}
 let ty = params["type"].as_str().unwrap_or("article").to_string();
 let title = params["title"].as_str().unwrap_or("未命名").to_string();
 let flat = json!({"type": ty, "title": title, "status": "draft",
@@ -190,10 +201,22 @@ Ok(out)
 }));
 let (db, save) = (db1.clone(), save1.clone());
 ctx.register_tool("content.update", "write", "content:write", "更新条目",
-Arc::new(move |params, _actor| {
+Arc::new(move |params, actor| {
 let (db, save) = (db.clone(), save.clone());
 Box::pin(async move {
 let id = params["id"].as_i64();
+if crate::full::changeset_review_enabled(&db.lock().unwrap()) {
+let out = {
+let mut guard = db.lock().unwrap();
+let before = guard["entries"].as_array().cloned().unwrap_or_default()
+.into_iter().find(|e| e["id"].as_i64() == id)
+.map(|e| e["draftData"].clone()).unwrap_or(Json::Null);
+crate::full::queue_changeset(&mut guard, &actor.label, json!({
+"kind": "update", "entryId": id, "patch": params["patch"], "before": before}))
+};
+save();
+return Ok(out);
+}
 let out = {
 let mut guard = db.lock().unwrap();
 let entry = guard["entries"].as_array_mut().unwrap()
@@ -218,6 +241,19 @@ Arc::new(move |params, actor| {
 let (db, save, kernel) = (db.clone(), save.clone(), kernel.clone());
 Box::pin(async move {
 let id = params["id"].as_i64();
+if crate::full::changeset_review_enabled(&db.lock().unwrap()) {
+let out = {
+let mut guard = db.lock().unwrap();
+let before = guard["entries"].as_array().cloned().unwrap_or_default()
+.into_iter().find(|e| e["id"].as_i64() == id)
+.map(|e| json!({"title": e["draftData"]["title"], "status": e["status"]}))
+.unwrap_or(Json::Null);
+crate::full::queue_changeset(&mut guard, &actor.label, json!({
+"kind": "publish", "entryId": id, "before": before}))
+};
+save();
+return Ok(out);
+}
 let entry = db.lock().unwrap()["entries"].as_array().cloned().unwrap_or_default()
 .into_iter().find(|e| e["id"].as_i64() == id)
 .ok_or_else(|| format!("条目不存在 {id:?}"))?;

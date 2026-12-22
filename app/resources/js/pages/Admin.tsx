@@ -7,7 +7,7 @@ import {
 import {
     Activity, BarChart3, Bell, Blocks, Bot, Calendar, FileText, Gauge, Globe, Image as ImageIcon,
     Inbox, KeyRound, Layers, LogOut, Mail, MessageSquare, Moon, Palette, Puzzle, Rss, Search,
-    Settings as SettingsIcon, ShoppingCart, Sparkles, Store, Sun, UserRound, Users,
+    Settings as SettingsIcon, ClipboardCheck, ShoppingCart, Sparkles, Store, Sun, UserRound, Users,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
@@ -1713,6 +1713,87 @@ function Account({ user, notify }: Json) {
     </div>;
 }
 
+function ChangeSets({ notify }: Json) {
+    const [data, setData] = useState<Json>(null);
+    const load = () => api('/admin-api/v1/changesets').then(setData).catch((e) => notify(e.message));
+    useEffect(() => { load(); }, []);
+    if (!data) return <div className="text-muted-foreground">加载中…</div>;
+    const toggle = async (enabled: boolean) => {
+        await api('/admin-api/v1/changesets/toggle', { method: 'POST', body: { enabled } });
+        notify(enabled ? '已开启：AI/Agent/插件写入先进入审核' : '已关闭：写入直接生效');
+        load();
+    };
+    const review = async (id: string, action: string) => {
+        try {
+            const r = await api(`/admin-api/v1/changesets/${id}/${action}`, { method: 'POST', body: {} });
+            notify(action === 'approve' ? `已批准并应用：${JSON.stringify(r.results)}` : '已拒绝');
+            load();
+        } catch (e: Json) { notify(e.message); }
+    };
+    const pending = (data.items || []).filter((c: Json) => c.status === 'pending');
+    const done = (data.items || []).filter((c: Json) => c.status !== 'pending');
+    const opView = (op: Json) => {
+        if (op.kind === 'create') return <div className="text-sm">
+            <div>新建 {op.type}：「{op.title}」</div>
+            {op.body && <p className="mt-1 line-clamp-3 text-muted-foreground">{op.body}</p>}
+        </div>;
+        if (op.kind === 'update') return <div className="space-y-1 text-sm">
+            {Object.entries(op.patch || {}).map(([k, v]: Json) => (
+                <div key={k} className="flex flex-wrap gap-2">
+                    <span className="font-medium">{k}</span>
+                    <span className="text-red-600 line-through">{String(op.before?.[k] ?? '（空）')}</span>
+                    <span>→</span>
+                    <span className="text-emerald-700">{String(v)}</span>
+                </div>
+            ))}
+        </div>;
+        return <div className="text-sm">发布「{op.before?.title}」（当前 {op.before?.status}）</div>;
+    };
+    const cardView = (c: Json) => (
+        <div key={c.id} className={card}>
+            <div className="flex flex-wrap items-center gap-2">
+                <h2 className="font-semibold">{c.title}</h2>
+                <Badge variant={c.status === 'pending' ? 'default' : 'secondary'}>
+                    {c.status === 'pending' ? '待审核' : c.status === 'approved' ? '已批准' : '已拒绝'}
+                </Badge>
+                <span className="text-xs text-muted-foreground">{c.actor} · {new Date(c.createdAt * 1000).toLocaleString()}</span>
+            </div>
+            <div className="mt-3 space-y-2">{(c.ops || []).map((op: Json, i: number) =>
+                <div key={i}>{opView(op)}</div>)}</div>
+            {c.status === 'pending' && <div className="mt-4 flex gap-2">
+                <Btn variant="primary" onClick={() => review(c.id, 'approve')}>批准并应用</Btn>
+                <Btn variant="danger" onClick={() => review(c.id, 'reject')}>拒绝</Btn>
+            </div>}
+            {c.reviewedBy && <div className="mt-2 text-xs text-muted-foreground">
+                {c.reviewedBy} 于 {new Date(c.reviewedAt * 1000).toLocaleString()} 审核</div>}
+        </div>
+    );
+    return <div className="space-y-4">
+        <div>
+            <h1 className="text-[26px] font-semibold tracking-tight">变更审核</h1>
+            <p className="mt-1 text-sm text-muted-foreground">
+                AI、Agent（MCP/API）与插件的内容写入先进入队列，人工批准后才生效。后台人工编辑不受影响。
+            </p>
+        </div>
+        <div className={card + ' flex items-center justify-between'}>
+            <div>
+                <div className="font-medium">写入审核</div>
+                <div className="text-sm text-muted-foreground">
+                    {data.reviewEnabled ? '已开启：工具写入生成待审 ChangeSet' : '已关闭：工具写入直接生效'}
+                </div>
+            </div>
+            <SwitchToggle checked={data.reviewEnabled} onChange={toggle} ariaLabel="写入审核开关" />
+        </div>
+        <h2 className="pt-2 text-sm font-semibold text-muted-foreground">待审核（{pending.length}）</h2>
+        {pending.length === 0 && <p className="text-sm text-muted-foreground">暂无待审变更。</p>}
+        {pending.map(cardView)}
+        {done.length > 0 && <>
+            <h2 className="pt-2 text-sm font-semibold text-muted-foreground">已审核</h2>
+            {done.map(cardView)}
+        </>}
+    </div>;
+}
+
 function Marketplace({ notify }: Json) {
     const [data, setData] = useState<Json>(null);
     const [identity, setIdentity] = useState('');
@@ -2235,7 +2316,8 @@ export default function Admin(props: Json) {
                 { view: 'agents', label: 'AI Agents', icon: Bot },
                 { view: 'api-keys', label: 'API Keys', icon: KeyRound },
                 { view: 'plugins', label: '插件', icon: Puzzle },
-                { view: 'marketplace', label: '插件市场', icon: Store }] },
+                { view: 'marketplace', label: '插件市场', icon: Store },
+                { view: 'changesets', label: '变更审核', icon: ClipboardCheck }] },
             { label: '站点', items: [
                 { view: 'appearance', label: '外观', icon: Palette },
                 { view: 'visibility', label: 'Visibility', icon: Globe },
@@ -2320,6 +2402,7 @@ export default function Admin(props: Json) {
             case 'settings': return <Settings notify={notify} reloadSchema={reloadSchema} />;
             case 'account': return <Account user={user} notify={notify} />;
             case 'marketplace': return <Marketplace notify={notify} />;
+            case 'changesets': return <ChangeSets notify={notify} />;
             case 'plugins': return <Plugins composition={composition} role={role} notify={notify}
                 refreshComposition={refreshComposition} />;
             case 'ai': return <AiGenerate role={role} notify={notify} />;

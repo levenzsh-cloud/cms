@@ -26,7 +26,7 @@ const ENTITY_TABLES: &[(&str, &str)] = &[
 
 const MISC_KEYS: &[&str] = &[
     "organization", "kv", "settings", "generatedPages", "sessions",
-    "invitations", "operations", "schemaVersions", "nextId", "aiSettings", "generatedPlugins", "jobs",
+    "invitations", "operations", "schemaVersions", "nextId", "aiSettings", "generatedPlugins", "jobs", "changeSets",
 ];
 
 pub enum Storage {
