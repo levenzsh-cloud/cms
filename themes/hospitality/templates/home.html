@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="hero">
+  <h1>{{ settings.heroTitle }}</h1>
+  <p>{{ settings.heroSubtitle }}</p>
+  <a class="cta" href="{{ localePrefix | safe }}/model">{{ settings.heroCta }}</a>
+  <a class="cta ghost" href="#inquiry">Get a BOQ quote</a>
+</section>
+
+{% if collections.project %}
+<section class="section">
+  <h2>Delivered projects</h2>
+  <div class="grid">
+    {% for e in collections.project %}
+    <a class="card" href="{{ e.url | safe }}">
+      {% if e.image %}<img src="{{ e.image | safe }}" alt="{{ e.title }}" loading="lazy">{% endif %}
+      <h3>{{ e.title }}</h3>
+      <p>{{ e.excerpt }}</p>
+      <span class="sku">{{ e.data.city }}{% if e.data.rooms %} · {{ e.data.rooms }} keys{% endif %}</span>
+    </a>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
+
+{% if collections.model %}
+<section class="section alt">
+  <h2>Catalogue by space</h2>
+  <div class="grid">
+    {% for e in collections.model %}
+    <a class="card" href="{{ e.url | safe }}">
+      {% if e.image %}<img src="{{ e.image | safe }}" alt="{{ e.title }}" loading="lazy">{% endif %}
+      <h3>{{ e.title }}</h3>
+      <p>{{ e.excerpt }}</p>
+      <span class="sku">{{ e.data.space }}{% if e.data.material %} · {{ e.data.material }}{% endif %}</span>
+    </a>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
+
+<div class="section">{{ homeSectionsHtml | safe }}</div>
+
+{% if collections.guide %}
+<section class="section">
+  <h2>FF&amp;E guides</h2>
+  <div class="grid">
+    {% for e in collections.guide %}
+    <a class="card" href="{{ e.url | safe }}">
+      <h3>{{ e.title }}</h3>
+      <p>{{ e.excerpt }}</p>
+    </a>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
+{% endblock %}

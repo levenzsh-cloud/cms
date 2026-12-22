@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="{{ locale }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ seo.title }}</title>
+<meta name="description" content="{{ seo.description }}">
+<link rel="canonical" href="{{ seo.canonical | safe }}">
+{% for alt in seo.hreflang %}<link rel="alternate" hreflang="{{ alt.locale }}" href="{{ alt.url | safe }}">
+{% endfor %}<meta property="og:type" content="{{ seo.ogType }}">
+<meta property="og:title" content="{{ seo.title }}">
+<meta property="og:description" content="{{ seo.description }}">
+<meta property="og:url" content="{{ seo.canonical }}">
+{% if seo.ogImage %}<meta property="og:image" content="{{ seo.ogImage | safe }}">{% endif %}
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="/theme-assets/style.css">
+<style>:root{--brand:{{ settings.primaryColor }}}</style>
+<script type="application/ld+json">{{ seo.jsonLd | safe }}</script>
+
+{% if settings.ga4Id or settings.gtmId or settings.metaPixelId %}
+<script>
+window.dataLayer = window.dataLayer || [];
+function gtag(){dataLayer.push(arguments);}
+// Consent Mode v2：默认拒绝，同意后更新
+gtag('consent', 'default', {ad_storage:'denied', analytics_storage:'denied',
+  ad_user_data:'denied', ad_personalization:'denied', wait_for_update: 500});
+</script>
+{% endif %}
+{% if settings.ga4Id %}<script async src="https://www.googletagmanager.com/gtag/js?id={{ settings.ga4Id }}"></script>
+<script>gtag('js', new Date()); gtag('config', '{{ settings.ga4Id }}');</script>{% endif %}
+{% if settings.gtmId %}<script>(function(w,d,s,l,i){w[l]=w[l]||[];w[l].push({'gtm.start':
+new Date().getTime(),event:'gtm.js'});var f=d.getElementsByTagName(s)[0],
+j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
+'https://www.googletagmanager.com/gtm.js?id='+i+dl;f.parentNode.insertBefore(j,f);
+})(window,document,'script','dataLayer','{{ settings.gtmId }}');</script>{% endif %}
+{% if settings.metaPixelId %}<script>
+!function(f,b,e,v,n,t,s){if(f.fbq)return;n=f.fbq=function(){n.callMethod?
+n.callMethod.apply(n,arguments):n.queue.push(arguments)};if(!f._fbq)f._fbq=n;
+n.push=n;n.loaded=!0;n.version='2.0';n.queue=[];t=b.createElement(e);t.async=!0;
+t.src=v;s=b.getElementsByTagName(e)[0];s.parentNode.insertBefore(t,s)}(window,
+document,'script','https://connect.facebook.net/en_US/fbevents.js');
+fbq('consent', 'revoke');
+fbq('init', '{{ settings.metaPixelId }}');
+fbq('track', 'PageView');
+</script>{% endif %}
+</head>
+<body>
+<header class="site-header">
+  <a class="brand" href="{{ homeUrl | safe }}">{{ settings.brand }}</a>
+  <nav>
+    <a href="{{ homeUrl | safe }}">Home</a>
+    <a href="{{ localePrefix | safe }}/project">Projects</a>
+    <a href="{{ localePrefix | safe }}/model">Catalogue</a>
+    <a href="{{ localePrefix | safe }}/guide">Guides</a>
+    <a href="#inquiry">Contact</a>
+  </nav>
+  <div class="lang-switch">
+    {% for l in locales %}<a href="{{ l.url | safe }}" {% if l.active %}class="active"{% endif %}>{{ l.label }}</a>{% endfor %}
+  </div>
+</header>
+<main>{% block content %}{% endblock %}</main>
+<section id="inquiry" class="inquiry">
+  <h2>Send an inquiry</h2>
+  <p>Tell us what you need — we reply within one business day.</p>
+  <form id="inquiry-form">
+    <input type="hidden" name="locale" value="{{ locale }}">
+    <input type="hidden" name="page" value="{{ seo.canonical }}">
+    <div class="row">
+      <input name="name" placeholder="Your name" required>
+      <input name="email" type="email" placeholder="Business email" required>
+    </div>
+    <div class="row">
+      <input name="company" placeholder="Company">
+      <input name="country" placeholder="Country">
+    </div>
+    <textarea name="message" rows="4" placeholder="Project, room count, BOQ list, destination port…" required></textarea>
+    <button type="submit">Send inquiry</button>
+    <p id="inquiry-msg" hidden></p>
+  </form>
+</section>
+<footer>
+  <div>{{ settings.brand }} — {{ settings.tagline }}</div>
+  <div>{{ settings.address }} · <a href="mailto:{{ settings.contactEmail }}">{{ settings.contactEmail }}</a></div>
+  <div>© {{ year }} {{ settings.brand }}. All rights reserved.</div>
+</footer>
+{% if settings.whatsapp %}<a class="whatsapp-float" href="https://wa.me/{{ settings.whatsapp }}" target="_blank" rel="noopener">WhatsApp</a>{% endif %}
+<script>
+// 第一方埋点 + UTM 双触点归因（数据存本站，不依赖第三方）
+(function () {
+  const qs = new URLSearchParams(location.search);
+  const utm = {};
+  ['source','medium','campaign','term','content'].forEach(k => {
+    const v = qs.get('utm_' + k); if (v) utm[k] = v;
+  });
+  const touch = { utm, referrer: document.referrer || '', landing: location.pathname, at: Date.now() };
+  try {
+    if (!localStorage.getItem('cms_first_touch')) localStorage.setItem('cms_first_touch', JSON.stringify(touch));
+    if (Object.keys(utm).length || document.referrer) localStorage.setItem('cms_last_touch', JSON.stringify(touch));
+    if (!localStorage.getItem('cms_visitor')) localStorage.setItem('cms_visitor', Math.random().toString(36).slice(2) + Date.now().toString(36));
+    if (!sessionStorage.getItem('cms_session')) sessionStorage.setItem('cms_session', Math.random().toString(36).slice(2));
+  } catch (e) {}
+  const visitor = (() => { try { return localStorage.getItem('cms_visitor') || ''; } catch { return ''; } })();
+  const session = (() => { try { return sessionStorage.getItem('cms_session') || ''; } catch { return ''; } })();
+  window.__cmsAttribution = () => {
+    try {
+      return {
+        firstTouch: JSON.parse(localStorage.getItem('cms_first_touch') || 'null'),
+        lastTouch: JSON.parse(localStorage.getItem('cms_last_touch') || 'null') ||
+                   JSON.parse(localStorage.getItem('cms_first_touch') || 'null'),
+        visitor,
+      };
+    } catch { return { visitor }; }
+  };
+  const send = (event) => {
+    const payload = JSON.stringify({ event, path: location.pathname,
+      locale: document.documentElement.lang, referrer: document.referrer || '',
+      utm, visitor, session });
+    if (window.__cmsConsent !== false && navigator.sendBeacon) navigator.sendBeacon('/collect', new Blob([payload], {type: 'application/json'}));
+    else fetch('/collect', { method: 'POST', headers: {'content-type':'application/json'}, body: payload, keepalive: true }).catch(() => {});
+  };
+  send('pageview');
+  if (/\/(product)\/[^/]+$/.test(location.pathname)) send('product_view');
+  document.querySelectorAll('.whatsapp-float').forEach(el =>
+    el.addEventListener('click', () => send('whatsapp_click')));
+})();
+document.getElementById('inquiry-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const data = Object.fromEntries(new FormData(e.target).entries());
+  data.attribution = window.__cmsAttribution ? window.__cmsAttribution() : null;
+  const msg = document.getElementById('inquiry-msg');
+  try {
+    const r = await fetch('/inquiry', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(data)});
+    msg.hidden = false;
+    msg.textContent = r.ok ? 'Thank you! We will reply within one business day.' : 'Please check the form and try again.';
+    if (r.ok) e.target.reset();
+  } catch { msg.hidden = false; msg.textContent = 'Network error, please try again.'; }
+});
+</script>
+
+{% if settings.cookieConsent %}
+<div id="cookie-consent" hidden style="position:fixed;left:16px;right:16px;bottom:16px;z-index:9999;background:#0f172a;color:#fff;border-radius:14px;padding:16px 20px;display:flex;gap:16px;align-items:center;justify-content:space-between;box-shadow:0 12px 32px rgba(0,0,0,.25);font-size:14px">
+  <span>We use cookies to analyze traffic and improve your experience. 拒绝后仅保留必要功能。</span>
+  <span style="display:flex;gap:8px;flex-shrink:0">
+    <button id="cc-decline" style="background:transparent;color:#fff;border:1px solid #475569;padding:8px 16px;border-radius:999px;cursor:pointer">Decline</button>
+    <button id="cc-accept" style="background:#4f46e5;color:#fff;border:0;padding:8px 20px;border-radius:999px;cursor:pointer;font-weight:600">Accept</button>
+  </span>
+</div>
+<script>
+(function(){
+  var KEY='cms-consent';
+  var saved=null; try{ saved=localStorage.getItem(KEY); }catch(e){}
+  function apply(granted){
+    if(window.gtag) gtag('consent','update',{
+      ad_storage: granted?'granted':'denied',
+      analytics_storage: granted?'granted':'denied',
+      ad_user_data: granted?'granted':'denied',
+      ad_personalization: granted?'granted':'denied'});
+    if(window.fbq) fbq('consent', granted?'grant':'revoke');
+    window.__cmsConsent = granted;
+  }
+  if(saved==='granted'||saved==='denied'){ apply(saved==='granted'); return; }
+  var bar=document.getElementById('cookie-consent');
+  bar.hidden=false;
+  document.getElementById('cc-accept').onclick=function(){
+    try{localStorage.setItem(KEY,'granted');}catch(e){} apply(true); bar.hidden=true; };
+  document.getElementById('cc-decline').onclick=function(){
+    try{localStorage.setItem(KEY,'denied');}catch(e){} apply(false); bar.hidden=true; };
+})();
+</script>
+{% endif %}
+</body>
+</html>

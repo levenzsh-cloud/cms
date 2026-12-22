@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="section">
+  <h1>{{ heading }}</h1>
+  <div class="grid">
+    {% for e in entries %}
+    <a class="card" href="{{ e.url | safe }}">
+      {% if e.image %}<img src="{{ e.image | safe }}" alt="{{ e.title }}" loading="lazy">{% endif %}
+      <h3>{{ e.title }}</h3>
+      <p>{{ e.excerpt }}</p>
+      {% if e.data.space %}<span class="sku">{{ e.data.space }}{% if e.data.material %} · {{ e.data.material }}{% endif %}</span>
+      {% elif e.data.city %}<span class="sku">{{ e.data.city }}{% if e.data.rooms %} · {{ e.data.rooms }} keys{% endif %}</span>
+      {% elif e.sku %}<span class="sku">{{ e.sku }}</span>{% endif %}
+    </a>
+    {% else %}
+    <p>No content yet.</p>
+    {% endfor %}
+  </div>
+</section>
+{% endblock %}
