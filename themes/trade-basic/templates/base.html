@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="{{ locale }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ seo.title }}</title>
+<meta name="description" content="{{ seo.description }}">
+<link rel="canonical" href="{{ seo.canonical | safe }}">
+{% for alt in seo.hreflang %}<link rel="alternate" hreflang="{{ alt.locale }}" href="{{ alt.url | safe }}">
+{% endfor %}<meta property="og:type" content="{{ seo.ogType }}">
+<meta property="og:title" content="{{ seo.title }}">
+<meta property="og:description" content="{{ seo.description }}">
+<meta property="og:url" content="{{ seo.canonical }}">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="/theme-assets/style.css">
+<style>:root{--brand:{{ settings.primaryColor }}}</style>
+<script type="application/ld+json">{{ seo.jsonLd | safe }}</script>
+</head>
+<body>
+<header class="site-header">
+  <a class="brand" href="{{ homeUrl | safe }}">{{ settings.brand }}</a>
+  <nav>
+    <a href="{{ homeUrl | safe }}">Home</a>
+    <a href="{{ localePrefix | safe }}/product">Products</a>
+    <a href="{{ localePrefix | safe }}/article">Articles</a>
+    <a href="#inquiry">Contact</a>
+  </nav>
+  <div class="lang-switch">
+    {% for l in locales %}<a href="{{ l.url | safe }}" {% if l.active %}class="active"{% endif %}>{{ l.label }}</a>{% endfor %}
+  </div>
+</header>
+<main>{% block content %}{% endblock %}</main>
+<section id="inquiry" class="inquiry">
+  <h2>Send an inquiry</h2>
+  <p>Tell us what you need — we reply within one business day.</p>
+  <form id="inquiry-form">
+    <input type="hidden" name="locale" value="{{ locale }}">
+    <input type="hidden" name="page" value="{{ seo.canonical }}">
+    <div class="row">
+      <input name="name" placeholder="Your name" required>
+      <input name="email" type="email" placeholder="Business email" required>
+    </div>
+    <div class="row">
+      <input name="company" placeholder="Company">
+      <input name="country" placeholder="Country">
+    </div>
+    <textarea name="message" rows="4" placeholder="Product, quantity, destination port…" required></textarea>
+    <button type="submit">Send inquiry</button>
+    <p id="inquiry-msg" hidden></p>
+  </form>
+</section>
+<footer>
+  <div>{{ settings.brand }} — {{ settings.tagline }}</div>
+  <div>{{ settings.address }} · <a href="mailto:{{ settings.contactEmail }}">{{ settings.contactEmail }}</a></div>
+  <div>© {{ year }} {{ settings.brand }}. All rights reserved.</div>
+</footer>
+{% if settings.whatsapp %}<a class="whatsapp-float" href="https://wa.me/{{ settings.whatsapp }}" target="_blank" rel="noopener">WhatsApp</a>{% endif %}
+<script>
+document.getElementById('inquiry-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const data = Object.fromEntries(new FormData(e.target).entries());
+  const msg = document.getElementById('inquiry-msg');
+  try {
+    const r = await fetch('/inquiry', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(data)});
+    msg.hidden = false;
+    msg.textContent = r.ok ? 'Thank you! We will reply within one business day.' : 'Please check the form and try again.';
+    if (r.ok) e.target.reset();
+  } catch { msg.hidden = false; msg.textContent = 'Network error, please try again.'; }
+});
+</script>
+</body>
+</html>

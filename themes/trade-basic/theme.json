@@ -1,0 +1,27 @@
+{
+  "id": "trade-basic",
+  "name": "Trade Basic",
+  "version": "1.0.0",
+  "description": "外贸产品站主题：产品目录、文章、询盘表单、WhatsApp 浮窗、多语言",
+  "templates": { "home": "home.html", "list": "list.html", "detail": "detail.html", "404": "404.html" },
+  "settingsDefaults": {
+    "brand": "ATLAS Living",
+    "tagline": "Ergonomic furniture for global workspaces",
+    "heroTitle": "Furniture engineered for the way the world works",
+    "heroSubtitle": "Factory-direct ergonomic chairs and desks, shipped to 40+ countries with full OEM/ODM support.",
+    "primaryColor": "#4f46e5",
+    "contactEmail": "sales@example.com",
+    "whatsapp": "",
+    "address": ""
+  },
+  "settingsSchema": [
+    { "key": "brand", "label": "品牌名", "type": "string" },
+    { "key": "tagline", "label": "标语", "type": "string" },
+    { "key": "heroTitle", "label": "首页主标题", "type": "string" },
+    { "key": "heroSubtitle", "label": "首页副标题", "type": "text" },
+    { "key": "primaryColor", "label": "主色", "type": "color" },
+    { "key": "contactEmail", "label": "联系邮箱", "type": "string" },
+    { "key": "whatsapp", "label": "WhatsApp 号码（国际格式）", "type": "string" },
+    { "key": "address", "label": "地址", "type": "string" }
+  ]
+}

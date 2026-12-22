@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block content %}
+<article class="detail">
+  <nav class="crumbs"><a href="{{ homeUrl | safe }}">Home</a> / <a href="{{ localePrefix | safe }}/{{ entry.type }}">{{ entry.typeLabel }}</a> / {{ entry.title }}</nav>
+  <h1>{{ entry.title }}</h1>
+  {% if entry.image %}<img class="hero-img" src="{{ entry.image | safe }}" alt="{{ entry.title }}">{% endif %}
+  {% if entry.sku %}<div class="meta">SKU: {{ entry.sku }}{% if entry.stock %} · Stock: {{ entry.stock }}{% endif %}</div>{% endif %}
+  <div class="body">{{ entry.bodyHtml | safe }}</div>
+  <a class="cta" href="#inquiry">Inquire about this {{ entry.type }}</a>
+</article>
+{% if related %}
+<section class="section alt">
+  <h2>Related</h2>
+  <div class="grid">
+    {% for e in related %}
+    <a class="card" href="{{ e.url | safe }}"><h3>{{ e.title }}</h3><p>{{ e.excerpt }}</p></a>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
+{% endblock %}

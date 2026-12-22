@@ -188,6 +188,8 @@ fn arr(db: &Json, key: &str) -> Vec<Json> {
     db[key].as_array().cloned().unwrap_or_default()
 }
 
+pub fn next_id_pub(db: &mut Json) -> i64 { next_id(db) }
+
 fn next_id(db: &mut Json) -> i64 {
     let id = db["nextId"].as_i64().unwrap_or(1000);
     db["nextId"] = json!(id + 1);
@@ -1487,6 +1489,34 @@ async fn admin(
                 }
                 _ => return fail(400, "bad_credentials", "当前密码不正确"),
             }
+        }
+        ("GET", [p]) if p == "theme" => {
+            let db = cms.db.lock().unwrap();
+            let (active, _meta, settings) = crate::theme::active_theme(&db);
+            return ok(json!({"active": active, "themes": crate::theme::list_themes(),
+                             "settings": settings}));
+        }
+        ("PUT", [p]) if p == "theme" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            if db["settings"].is_null() { db["settings"] = json!({}); }
+            if let Some(id) = body["active"].as_str() {
+                if !crate::theme::list_themes().iter().any(|t| t["id"] == id) {
+                    return fail(422, "unknown_theme", "主题不存在");
+                }
+                db["settings"]["activeTheme"] = json!(id);
+            }
+            if body["settings"].is_object() {
+                if db["settings"]["themeSettings"].is_null() {
+                    db["settings"]["themeSettings"] = json!({});
+                }
+                for (k, v) in body["settings"].as_object().unwrap() {
+                    db["settings"]["themeSettings"][k] = v.clone();
+                }
+            }
+            audit(&mut db, &auth.actor, "theme.update", "theme", "");
+            let (active, _m, settings) = crate::theme::active_theme(&db);
+            return ok(json!({"active": active, "settings": settings}));
         }
         ("GET", [p]) if p == "organization" => {
             let db = cms.db.lock().unwrap();

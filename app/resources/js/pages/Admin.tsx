@@ -6,7 +6,7 @@ import {
 } from '../components/kit';
 import {
     Activity, BarChart3, Bell, Blocks, Bot, Calendar, FileText, Gauge, Globe, Image as ImageIcon,
-    Inbox, KeyRound, Layers, LogOut, Mail, MessageSquare, Moon, Puzzle, Rss, Search,
+    Inbox, KeyRound, Layers, LogOut, Mail, MessageSquare, Moon, Palette, Puzzle, Rss, Search,
     Settings as SettingsIcon, ShoppingCart, Sparkles, Sun, UserRound, Users,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
@@ -1154,6 +1154,88 @@ function Operations({ notify }: Json) {
     </div>;
 }
 
+function Appearance({ notify }: Json) {
+    const [data, setData] = useState<Json>(null);
+    const [form, setForm] = useState<Json>({});
+    const [saving, setSaving] = useState(false);
+    useEffect(() => {
+        api('/admin-api/v1/theme').then((d) => { setData(d); setForm(d.settings || {}); })
+            .catch((e) => notify(e.message));
+    }, []);
+    if (!data) return <div className="text-muted-foreground">加载中…</div>;
+    const activeTheme = (data.themes || []).find((t: Json) => t.id === data.active);
+    const schema: Json[] = activeTheme?.settingsSchema || [];
+    const save = async () => {
+        setSaving(true);
+        try {
+            const r = await api('/admin-api/v1/theme', { method: 'PUT', body: { settings: form } });
+            setForm(r.settings || form); notify('主题设置已保存，前台即时生效');
+        } catch (e: Json) { notify(e.message); } finally { setSaving(false); }
+    };
+    const activate = async (id: string) => {
+        try {
+            await api('/admin-api/v1/theme', { method: 'PUT', body: { active: id } });
+            const d = await api('/admin-api/v1/theme');
+            setData(d); setForm(d.settings || {}); notify('主题已切换');
+        } catch (e: Json) { notify(e.message); }
+    };
+    return <div className="space-y-4">
+        <div className="flex flex-wrap items-end justify-between gap-3">
+            <div>
+                <h1 className="text-[26px] font-semibold tracking-tight">外观</h1>
+                <p className="mt-1 text-sm text-muted-foreground">前台主题与品牌设置，保存后即时生效（页面缓存自动失效）。</p>
+            </div>
+            <div className="flex gap-2">
+                <a className={btn} href="/" target="_blank" rel="noreferrer">查看前台</a>
+                <a className={btn} href="/en/" target="_blank" rel="noreferrer">英文版 /en/</a>
+            </div>
+        </div>
+        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+            {(data.themes || []).map((t: Json) => (
+                <div key={t.id} className={`${card} ${t.id === data.active ? 'ring-2 ring-primary/60' : ''}`}>
+                    <div className="flex items-center justify-between gap-2">
+                        <h2 className="font-semibold">{t.name}</h2>
+                        {t.id === data.active
+                            ? <Badge>使用中</Badge>
+                            : <Btn onClick={() => activate(t.id)}>启用</Btn>}
+                    </div>
+                    <p className="mt-1 text-sm text-muted-foreground">{t.description}</p>
+                    <p className="mt-2 text-xs text-muted-foreground">{t.id} · v{t.version}</p>
+                </div>
+            ))}
+        </div>
+        <div className={card}>
+            <h2 className="mb-1 font-semibold">主题设置{activeTheme ? ` · ${activeTheme.name}` : ''}</h2>
+            <p className="mb-4 text-sm text-muted-foreground">由主题的 settingsSchema 驱动，换主题自动换表单。WhatsApp 号码填了，前台才出现浮窗按钮。</p>
+            <div className="grid gap-4 md:grid-cols-2">
+                {schema.map((f: Json) => (
+                    <div key={f.key} className={f.type === 'text' ? 'md:col-span-2' : ''}>
+                        <label className={label}>{f.label}</label>
+                        {f.type === 'text'
+                            ? <TextArea rows={2} value={form[f.key] || ''}
+                                onChange={(e) => setForm({ ...form, [f.key]: e.target.value })} />
+                            : f.type === 'color'
+                                ? <div className="flex items-center gap-2">
+                                    <input type="color" aria-label={f.label}
+                                        className="h-9 w-12 cursor-pointer rounded-md border bg-background p-1"
+                                        value={form[f.key] || '#4f46e5'}
+                                        onChange={(e) => setForm({ ...form, [f.key]: e.target.value })} />
+                                    <TextInput value={form[f.key] || ''}
+                                        onChange={(e) => setForm({ ...form, [f.key]: e.target.value })} />
+                                </div>
+                                : <TextInput value={form[f.key] || ''}
+                                    placeholder={f.key === 'whatsapp' ? '+86 138…' : ''}
+                                    onChange={(e) => setForm({ ...form, [f.key]: e.target.value })} />}
+                    </div>
+                ))}
+            </div>
+            <Btn variant="primary" className="mt-4" disabled={saving} onClick={save}>
+                {saving ? '保存中…' : '保存主题设置'}
+            </Btn>
+        </div>
+    </div>;
+}
+
 function Settings({ notify, reloadSchema }: Json) {
     const [site, setSite] = useState<Json>(null);
     const [org, setOrg] = useState<Json>(null);
@@ -1677,6 +1759,7 @@ export default function Admin(props: Json) {
                 { view: 'api-keys', label: 'API Keys', icon: KeyRound },
                 { view: 'plugins', label: '插件', icon: Puzzle }] },
             { label: '站点', items: [
+                { view: 'appearance', label: '外观', icon: Palette },
                 { view: 'visibility', label: 'Visibility', icon: Globe },
                 { view: 'operations', label: '运维', icon: Activity },
                 { view: 'settings', label: '站点设置', icon: SettingsIcon },
@@ -1732,6 +1815,7 @@ export default function Admin(props: Json) {
             case 'api-keys': return <ApiKeys notify={notify} />;
             case 'visibility': return <Visibility notify={notify} />;
             case 'operations': return <Operations notify={notify} />;
+            case 'appearance': return <Appearance notify={notify} />;
             case 'settings': return <Settings notify={notify} reloadSchema={reloadSchema} />;
             case 'account': return <Account user={user} notify={notify} />;
             case 'plugins': return <Plugins composition={composition} role={role} notify={notify}

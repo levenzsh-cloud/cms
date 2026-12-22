@@ -255,3 +255,85 @@ pub async fn media_file(request: Request) -> Response {
         Err(_) => (StatusCode::NOT_FOUND, "not found").into_response(),
     }
 }
+
+/// GET / 与前端页面（主题 SSR）
+/// GET /build/{*path} —— 后台前端构建产物（app/public/build）。
+/// 必须显式注册在前台 catch-all 之前，否则主题路由会吞掉 JS/CSS，后台白屏。
+pub async fn build_asset(request: Request) -> Response {
+    let path = request.path().to_string();
+    let name = path.trim_start_matches("/build/").trim_start_matches("build/");
+    if name.contains("..") || name.starts_with('/') {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    let file = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("public").join("build").join(name);
+    match std::fs::read(&file) {
+        Ok(bytes) => {
+            let ct = match name.rsplit('.').next().unwrap_or("") {
+                "js" | "mjs" => "text/javascript; charset=utf-8",
+                "css" => "text/css; charset=utf-8",
+                "json" | "map" => "application/json",
+                "svg" => "image/svg+xml",
+                "png" => "image/png",
+                "woff2" => "font/woff2",
+                "woff" => "font/woff",
+                _ => "application/octet-stream",
+            };
+            (StatusCode::OK, bytes).into_response()
+                .with_header("content-type", ct)
+                .with_header("cache-control", "public, max-age=31536000, immutable")
+        }
+        Err(_) => (StatusCode::NOT_FOUND, "not found").into_response(),
+    }
+}
+
+pub async fn frontend(request: Request) -> Response {
+    let path = request.path().trim_start_matches('/').to_string();
+    let db = cms().db.lock().unwrap().clone();
+    let (status, html) = crate::theme::render_frontend(&db, &path);
+    let code = if status == 404 { StatusCode::NOT_FOUND } else { StatusCode::OK };
+    (code, html).into_response()
+        .with_header("content-type", "text/html; charset=utf-8")
+        .with_header("cache-control", "public, max-age=60")
+}
+
+/// GET /theme-assets/{name}
+pub async fn theme_asset(request: Request) -> Response {
+    let path = request.path().to_string();
+    let name = path.trim_start_matches("/theme-assets/").trim_start_matches("theme-assets/");
+    let db = cms().db.lock().unwrap().clone();
+    match crate::theme::theme_asset(&db, name) {
+        Some((ct, bytes)) => (StatusCode::OK, bytes).into_response()
+            .with_header("content-type", &ct)
+            .with_header("cache-control", "public, max-age=3600"),
+        None => (StatusCode::NOT_FOUND, "not found").into_response(),
+    }
+}
+
+/// POST /inquiry —— 前台询盘表单（落 KV inquiries，后台询盘插件可见）
+pub async fn inquiry(request: Request) -> Response {
+    let body: Value = request.json().unwrap_or_else(|_| json!({}));
+    let get = |k: &str| body[k].as_str().unwrap_or("").to_string();
+    let (name, email, message) = (get("name"), get("email"), get("message"));
+    if name.is_empty() || !email.contains('@') || message.is_empty() {
+        return (StatusCode::UNPROCESSABLE_ENTITY, "name/email/message required").into_response();
+    }
+    let cms = cms();
+    {
+        let mut db = cms.db.lock().unwrap();
+        if db["kv"]["inquiries"].is_null() {
+            db["kv"]["inquiries"] = json!([]);
+        }
+        let id = crate::full::next_id_pub(&mut db);
+        db["kv"]["inquiries"].as_array_mut().unwrap().push(json!({
+            "id": id, "name": name, "email": email, "company": get("company"),
+            "country": get("country"), "message": message,
+            "locale": get("locale"), "page": get("page"),
+            "source": "website-form", "status": "new",
+            "createdAt": crate::full::now(),
+        }));
+    }
+    cms.save();
+    (StatusCode::OK, json!({"ok": true}).to_string()).into_response()
+        .with_header("content-type", "application/json")
+}
