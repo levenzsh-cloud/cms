@@ -110,6 +110,22 @@ pub struct Contributes {
     /// 公开/受保护路由（挂载在 /p/{pluginId}/ 下，转发到插件工具）
     #[serde(default)]
     pub routes: Vec<RouteContrib>,
+    /// 设置页 schema：{fields:[{key,label,type,default,options?}]}
+    /// 宿主自动生成表单，值存插件 KV settings（ctx.kv.get('settings')）
+    #[serde(default)]
+    pub settings: Option<Json>,
+    /// Dashboard 小部件：{id,title,page}，page 指向本插件 Schema 页
+    #[serde(default)]
+    pub widgets: Vec<WidgetContrib>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WidgetContrib {
+    pub id: String,
+    pub title: String,
+    pub page: String,
+    #[serde(default = "default_menu_order")]
+    pub order: i64,
 }
 
 /// 后台菜单贡献：label/icon/section/order 决定侧边栏呈现，page 指向 contributes.pages 的 id。
@@ -127,6 +143,9 @@ pub struct MenuContrib {
     /// 可见所需能力（空 = 所有登录用户）
     #[serde(default)]
     pub cap: Option<String>,
+    /// 父菜单 id（本插件内，子菜单缩进显示在父菜单下）
+    #[serde(default)]
+    pub parent: Option<String>,
 }
 fn default_menu_icon() -> String { "puzzle".to_string() }
 fn default_menu_section() -> String { "插件".to_string() }
@@ -209,6 +228,8 @@ struct State {
     pages: HashMap<String, (String, Json)>, // "plugin/page" -> (plugin, schema)
     menus: HashMap<String, (String, MenuContrib)>, // "plugin/menu" -> (owner, menu)
     routes: HashMap<String, (String, RouteContrib)>, // "plugin/path" -> (owner, route)
+    settings: HashMap<String, Json>, // plugin -> settings schema
+    widgets: HashMap<String, (String, WidgetContrib)>, // "plugin/widget" -> (owner, widget)
     audit: Vec<Json>,
 }
 
@@ -225,6 +246,8 @@ pub struct PluginCtx {
     pages: Vec<(String, Json)>,
     menus: Vec<(String, MenuContrib)>,
     routes: Vec<(String, RouteContrib)>,
+    settings_schema: Option<Json>,
+    widgets: Vec<(String, WidgetContrib)>,
     listeners: Vec<(String, EventListener)>,
     event_defs: Vec<(String, String)>,
     kernel: Arc<Kernel>,
@@ -261,6 +284,12 @@ impl PluginCtx {
     }
     pub fn register_menu(&mut self, menu: MenuContrib) {
         self.menus.push((format!("{}/{}", self.plugin_id, menu.id), menu));
+    }
+    pub fn register_settings(&mut self, schema: Json) {
+        self.settings_schema = Some(schema);
+    }
+    pub fn register_widget(&mut self, widget: WidgetContrib) {
+        self.widgets.push((format!("{}/{}", self.plugin_id, widget.id), widget));
     }
     pub fn register_route(&mut self, route: RouteContrib) {
         let path = route.path.trim_start_matches('/').to_string();
@@ -364,6 +393,8 @@ impl Kernel {
             pages: Vec::new(),
             menus: Vec::new(),
             routes: Vec::new(),
+            settings_schema: None,
+            widgets: Vec::new(),
             listeners: Vec::new(),
             event_defs: Vec::new(),
             kernel: self.clone(),
@@ -412,6 +443,20 @@ impl Kernel {
                         dispose: Box::new(|| {}),
                     });
                     st.routes.insert(key, (id.to_string(), route));
+                }
+                if let Some(schema) = ctx.settings_schema {
+                    effects.push(Effect {
+                        label: format!("settings:{id}"),
+                        dispose: Box::new(|| {}),
+                    });
+                    st.settings.insert(id.to_string(), schema);
+                }
+                for (key, widget) in ctx.widgets {
+                    effects.push(Effect {
+                        label: format!("widget:{key}"),
+                        dispose: Box::new(|| {}),
+                    });
+                    st.widgets.insert(key, (id.to_string(), widget));
                 }
                 for (event, listener) in ctx.listeners {
                     effects.push(Effect {
@@ -480,6 +525,8 @@ impl Kernel {
             st.pages.retain(|_, (owner, _)| owner != id);
             st.menus.retain(|_, (owner, _)| owner != id);
             st.routes.retain(|_, (owner, _)| owner != id);
+            st.settings.remove(id);
+            st.widgets.retain(|_, (owner, _)| owner != id);
             for ev in st.events.values_mut() {
                 ev.listeners.retain(|(owner, _)| owner != id);
             }
@@ -660,7 +707,7 @@ impl Kernel {
         let mut items: Vec<Json> = st.menus.iter().map(|(key, (owner, m))| json!({
             "key": key, "plugin": owner, "id": m.id, "label": m.label, "icon": m.icon,
             "section": m.section, "order": m.order, "page": format!("{owner}/{}", m.page),
-            "cap": m.cap,
+            "cap": m.cap, "parent": m.parent,
         })).collect();
         items.sort_by(|a, b| {
             (a["section"].as_str(), a["order"].as_i64(), a["label"].as_str())
@@ -689,13 +736,29 @@ impl Kernel {
         let mut items: Vec<Json> = st.menus.iter().map(|(key, (owner, m))| json!({
             "key": key, "plugin": owner, "id": m.id, "label": m.label, "icon": m.icon,
             "section": m.section, "order": m.order, "page": format!("{owner}/{}", m.page),
-            "cap": m.cap,
+            "cap": m.cap, "parent": m.parent,
         })).collect();
         items.sort_by(|a, b| {
             (a["section"].as_str(), a["order"].as_i64(), a["label"].as_str())
                 .cmp(&(b["section"].as_str(), b["order"].as_i64(), b["label"].as_str()))
         });
         items
+    }
+
+    pub fn settings_schema(&self, plugin: &str) -> Option<Json> {
+        self.state.lock().unwrap().settings.get(plugin).cloned()
+    }
+    fn widgets_locked(&self, st: &State) -> Vec<Json> {
+        let mut items: Vec<Json> = st.widgets.iter().map(|(key, (owner, w))| json!({
+            "key": key, "plugin": owner, "id": w.id, "title": w.title,
+            "page": format!("{owner}/{}", w.page), "order": w.order,
+        })).collect();
+        items.sort_by_key(|w| w["order"].as_i64().unwrap_or(50));
+        items
+    }
+    pub fn widgets(&self) -> Vec<Json> {
+        let st = self.state.lock().unwrap();
+        self.widgets_locked(&st)
     }
 
     /// 组装树导出（等价 dsh --dump-config）
@@ -715,6 +778,8 @@ impl Kernel {
             })).collect::<Vec<_>>(),
             "pages": st.pages.keys().collect::<Vec<_>>(),
             "menus": self.menus_locked(&st),
+            "pluginSettings": st.settings.keys().collect::<Vec<_>>(),
+            "widgets": self.widgets_locked(&st),
             "routes": st.routes.iter().map(|(key, (owner, r))| json!({
                 "key": key, "plugin": owner, "path": format!("/p/{key}"),
                 "method": r.method, "tool": r.tool, "public": r.public,
@@ -801,7 +866,7 @@ mod tests {
                 ctx.register_page(json!({"id": "home", "title": "RSS"}));
                 ctx.register_menu(MenuContrib {
                     id: "rss".into(), label: "RSS 订阅".into(), icon: "rss".into(),
-                    section: "内容".into(), order: 60, page: "home".into(), cap: None,
+                    section: "内容".into(), order: 60, page: "home".into(), cap: None, parent: None,
                 });
                 ctx.register_route(RouteContrib {
                     path: "/feed.xml".into(), tool: "plugin.rss.feed".into(),

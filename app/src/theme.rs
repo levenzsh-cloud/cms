@@ -213,19 +213,36 @@ fn render_uncached(db: &Json, path: &str) -> (u16, String) {
                     ctx["entry"] = view.clone();
                     ctx["related"] = json!(related);
                     let is_product = *ty == "product";
-                    ("detail.html", 200,
-                     format!("{} — {brand}", view["title"].as_str().unwrap_or("")),
-                     view["excerpt"].as_str().unwrap_or("").to_string(),
+                    // 每条目 SEO 覆盖（publishedData.seo）：title/description/ogImage/faq
+                    let seo = &view["data"]["seo"];
+                    let seo_title = seo["title"].as_str().filter(|t| !t.is_empty())
+                        .map(|t| t.to_string())
+                        .unwrap_or_else(|| format!("{} — {brand}", view["title"].as_str().unwrap_or("")));
+                    let seo_desc = seo["description"].as_str().filter(|t| !t.is_empty())
+                        .map(|t| t.to_string())
+                        .unwrap_or_else(|| view["excerpt"].as_str().unwrap_or("").to_string());
+                    ctx["ogImage"] = seo["ogImage"].clone();
+                    let mut graphs = vec![if is_product {
+                        json!({"@context":"https://schema.org","@type":"Product",
+                               "name":view["title"],"sku":view["sku"],
+                               "description":seo_desc,
+                               "brand":{"@type":"Brand","name":brand}})
+                    } else {
+                        json!({"@context":"https://schema.org","@type":"Article",
+                               "headline":view["title"],"description":seo_desc})
+                    }];
+                    // GEO：FAQ 结构化数据（AI 引擎最爱引用的形态）
+                    if let Some(faq) = seo["faq"].as_array().filter(|f| !f.is_empty()) {
+                        graphs.push(json!({"@context":"https://schema.org","@type":"FAQPage",
+                            "mainEntity": faq.iter().map(|f| json!({
+                                "@type":"Question","name":f["q"],
+                                "acceptedAnswer":{"@type":"Answer","text":f["a"]}}))
+                                .collect::<Vec<_>>()}));
+                        ctx["faq"] = json!(faq);
+                    }
+                    ("detail.html", 200, seo_title, seo_desc,
                      if is_product { "product" } else { "article" },
-                     if is_product {
-                         json!({"@context":"https://schema.org","@type":"Product",
-                                "name":view["title"],"sku":view["sku"],
-                                "description":view["excerpt"],
-                                "brand":{"@type":"Brand","name":brand}})
-                     } else {
-                         json!({"@context":"https://schema.org","@type":"Article",
-                                "headline":view["title"],"description":view["excerpt"]})
-                     })
+                     json!(graphs))
                 }
                 None => ("404.html", 404, format!("Not found — {brand}"), String::new(),
                          "website", json!({})),
@@ -239,7 +256,7 @@ fn render_uncached(db: &Json, path: &str) -> (u16, String) {
         if rest.is_empty() { "/".to_string() } else { format!("/{}", rest.join("/")) });
     ctx["seo"] = json!({
         "title": title, "description": description, "canonical": canonical,
-        "hreflang": hreflang, "ogType": og_type,
+        "hreflang": hreflang, "ogType": og_type, "ogImage": ctx["ogImage"],
         "jsonLd": json_ld.to_string(),
     });
 
@@ -281,4 +298,45 @@ pub fn theme_asset(db: &Json, name: &str) -> Option<(String, Vec<u8>)> {
         _ => "application/octet-stream",
     };
     Some((ct.to_string(), bytes))
+}
+
+/// Markdown twin：/{type}/{slug}.md —— 给 AI 引擎的干净文本版（GEO）
+pub fn render_markdown(db: &Json, path: &str) -> Option<String> {
+    let site = site(db);
+    let site_slug = site["slug"].as_str().unwrap_or("default");
+    let default_locale = site["defaultLocale"].as_str().unwrap_or("zh-CN").to_string();
+    let locales: Vec<String> = site["locales"].as_array().cloned().unwrap_or_default()
+        .iter().filter_map(|l| l.as_str().map(|s| s.to_string())).collect();
+    let base_url = site["baseUrl"].as_str().unwrap_or("http://localhost:8000")
+        .trim_end_matches('/').to_string();
+    let clean = path.trim_end_matches(".md");
+    let segments: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
+    let (locale, rest) = if !segments.is_empty()
+        && locales.iter().any(|l| l == segments[0]) && segments[0] != default_locale {
+        (segments[0].to_string(), &segments[1..])
+    } else {
+        (default_locale.clone(), &segments[..])
+    };
+    let [ty, slug] = rest else { return None };
+    let e = published(db, site_slug, ty, &locale, &default_locale)
+        .into_iter().find(|e| e["slug"] == *slug)?;
+    let view = entry_view(&e, "");
+    let seo = &view["data"]["seo"];
+    let mut md = format!("# {}\n\n", view["title"].as_str().unwrap_or(""));
+    if let Some(d) = seo["description"].as_str().filter(|d| !d.is_empty()) {
+        md.push_str(&format!("> {d}\n\n"));
+    } else if let Some(x) = view["excerpt"].as_str().filter(|x| !x.is_empty()) {
+        md.push_str(&format!("> {x}\n\n"));
+    }
+    md.push_str(&strip_tags(view["data"]["body"].as_str().unwrap_or("")));
+    md.push_str("\n");
+    if let Some(faq) = seo["faq"].as_array().filter(|f| !f.is_empty()) {
+        md.push_str("\n## FAQ\n");
+        for f in faq {
+            md.push_str(&format!("\n### {}\n\n{}\n",
+                f["q"].as_str().unwrap_or(""), f["a"].as_str().unwrap_or("")));
+        }
+    }
+    md.push_str(&format!("\n---\nSource: {base_url}/{ty}/{slug}\n"));
+    Some(md)
 }

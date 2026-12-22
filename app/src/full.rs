@@ -686,6 +686,215 @@ fn store_media_file(data_url: &str, filename: &str, sha: &str) -> Option<String>
     Some(format!("/media-files/{name}"))
 }
 
+/// 渠道归类：UTM source 优先，其次 referrer 域名，最后 direct。
+pub fn channel_of(utm_source: &str, referrer: &str) -> String {
+    if !utm_source.is_empty() {
+        return utm_source.to_string();
+    }
+    if let Some(rest) = referrer.split("://").nth(1) {
+        let host = rest.split('/').next().unwrap_or("");
+        if !host.is_empty() {
+            return host.trim_start_matches("www.").to_string();
+        }
+    }
+    "direct".to_string()
+}
+
+/// 埋点汇总：漏斗、渠道、热门页、询盘归因（近 30 天）。
+fn analytics_summary(db: &Json) -> Json {
+    use std::collections::{HashMap, HashSet};
+    let since = now() - 30 * 86400;
+    let events: Vec<Json> = arr(db, "analyticsEvents").into_iter()
+        .filter(|e| e["at"].as_i64().unwrap_or(0) >= since).collect();
+    let mut visitors = HashSet::new();
+    let (mut pageviews, mut product_views, mut whatsapp_clicks) = (0i64, 0i64, 0i64);
+    let mut channels: HashMap<String, (HashSet<String>, i64)> = HashMap::new();
+    let mut pages: HashMap<String, i64> = HashMap::new();
+    let mut locales: HashMap<String, i64> = HashMap::new();
+    for e in &events {
+        let v = e["visitor"].as_str().unwrap_or("").to_string();
+        if !v.is_empty() { visitors.insert(v.clone()); }
+        match e["event"].as_str().unwrap_or("") {
+            "pageview" => {
+                pageviews += 1;
+                *pages.entry(e["path"].as_str().unwrap_or("/").to_string()).or_default() += 1;
+                *locales.entry(e["locale"].as_str().unwrap_or("").to_string()).or_default() += 1;
+                let ch = channel_of(e["utm"]["source"].as_str().unwrap_or(""),
+                                    e["referrer"].as_str().unwrap_or(""));
+                let entry = channels.entry(ch).or_default();
+                if !v.is_empty() { entry.0.insert(v); }
+                entry.1 += 1;
+            }
+            "product_view" => product_views += 1,
+            "whatsapp_click" => whatsapp_clicks += 1,
+            _ => {}
+        }
+    }
+    let inquiries: Vec<Json> = db["kv"]["inquiries"].as_array().cloned().unwrap_or_default()
+        .into_iter().filter(|i| i["createdAt"].as_i64().unwrap_or(0) >= since).collect();
+    let mut inquiry_channels: HashMap<String, i64> = HashMap::new();
+    for i in &inquiries {
+        let last = &i["attribution"]["lastTouch"];
+        let ch = channel_of(last["utm"]["source"].as_str().unwrap_or(""),
+                            last["referrer"].as_str().unwrap_or(""));
+        *inquiry_channels.entry(ch).or_default() += 1;
+    }
+    let mut channel_rows: Vec<Json> = channels.iter().map(|(ch, (vs, pv))| json!({
+        "channel": ch, "visitors": vs.len(), "pageviews": pv,
+        "inquiries": inquiry_channels.get(ch).copied().unwrap_or(0),
+    })).collect();
+    // 只有询盘没有访问记录的渠道也列出
+    for (ch, n) in &inquiry_channels {
+        if !channels.contains_key(ch) {
+            channel_rows.push(json!({"channel": ch, "visitors": 0, "pageviews": 0, "inquiries": n}));
+        }
+    }
+    channel_rows.sort_by_key(|r| std::cmp::Reverse(r["pageviews"].as_i64().unwrap_or(0)));
+    let mut top_pages: Vec<Json> = pages.iter()
+        .map(|(p, n)| json!({"path": p, "views": n})).collect();
+    top_pages.sort_by_key(|r| std::cmp::Reverse(r["views"].as_i64().unwrap_or(0)));
+    top_pages.truncate(10);
+    let conversion = if visitors.is_empty() { 0.0 }
+        else { inquiries.len() as f64 / visitors.len() as f64 * 100.0 };
+    json!({
+        "days": 30,
+        "totals": {"visitors": visitors.len(), "pageviews": pageviews,
+                   "productViews": product_views, "whatsappClicks": whatsapp_clicks,
+                   "inquiries": inquiries.len(),
+                   "conversionRate": (conversion * 10.0).round() / 10.0},
+        "channels": channel_rows,
+        "topPages": top_pages,
+        "locales": locales.iter().map(|(l, n)| json!({"locale": l, "views": n})).collect::<Vec<_>>(),
+        "recentInquiries": inquiries.iter().rev().take(10).cloned().collect::<Vec<_>>(),
+    })
+}
+
+
+/* ---- 多语言翻译工作流 ---- */
+
+fn entry_title(e: &Json) -> String {
+    e["draftData"]["title"].as_str()
+        .or_else(|| e["draftData"]["name"].as_str())
+        .unwrap_or("未命名").to_string()
+}
+
+/// 覆盖率：以默认语言已发布条目为源，逐语言统计已译/缺失/过期。
+fn i18n_coverage(db: &Json) -> Json {
+    let site = arr(db, "sites").into_iter().find(|s| s["deletedAt"].is_null())
+        .unwrap_or_else(|| json!({"defaultLocale":"zh-CN","locales":["zh-CN","en"]}));
+    let default_locale = site["defaultLocale"].as_str().unwrap_or("zh-CN").to_string();
+    let locales: Vec<String> = site["locales"].as_array().cloned().unwrap_or_default()
+        .iter().filter_map(|l| l.as_str().map(|s| s.to_string())).collect();
+    let entries = arr(db, "entries");
+    let sources: Vec<&Json> = entries.iter()
+        .filter(|e| e["locale"] == default_locale.as_str()
+            && e["status"] == "published" && e["trashedAt"].is_null()
+            && e["postType"] != "site_settings" && e["postType"] != "author")
+        .collect();
+    let mut rows = Vec::new();
+    for locale in locales.iter().filter(|l| **l != default_locale) {
+        let (mut translated, mut missing, mut stale) = (0, 0, 0);
+        let mut items = Vec::new();
+        for src in &sources {
+            let tr = entries.iter().find(|e| e["locale"] == locale.as_str()
+                && e["postType"] == src["postType"] && e["slug"] == src["slug"]
+                && e["trashedAt"].is_null());
+            let state = match tr {
+                None => { missing += 1; "missing" }
+                Some(t) if t["translatedFromVersion"].as_i64().unwrap_or(0)
+                    < src["version"].as_i64().unwrap_or(1) => { stale += 1; "stale" }
+                Some(_) => { translated += 1; "translated" }
+            };
+            items.push(json!({"sourceId": src["id"], "postType": src["postType"],
+                "slug": src["slug"], "title": entry_title(src), "state": state,
+                "translationId": tr.map(|t| t["id"].clone()).unwrap_or(Json::Null),
+                "translationStatus": tr.map(|t| t["status"].clone()).unwrap_or(Json::Null)}));
+        }
+        let total = sources.len() as i64;
+        rows.push(json!({"locale": locale, "total": total, "translated": translated,
+            "missing": missing, "stale": stale,
+            "coverage": if total == 0 { 100.0 } else { (translated as f64 / total as f64 * 1000.0).round() / 10.0 },
+            "items": items}));
+    }
+    json!({"defaultLocale": default_locale, "locales": locales,
+           "sourceCount": sources.len(), "rows": rows,
+           "glossary": db["settings"]["glossary"].clone()})
+}
+
+fn mock_translate(text: &str, target: &str) -> String {
+    // 无 AI 服务商时的占位译稿（明确标注，待人工或配置 AI 后重译）
+    format!("[{target} draft] {text}")
+}
+
+
+/* ---- SEO/GEO 审计 ---- */
+
+/// 单条目 SEO/GEO 检查：返回 (分数, 问题列表)。GEO = 被 AI 引擎引用的就绪度。
+fn seo_check(e: &Json) -> (i64, Vec<String>) {
+    let d = if e["publishedData"].is_object() { &e["publishedData"] } else { &e["draftData"] };
+    let seo = &d["seo"];
+    let title = d["title"].as_str().unwrap_or("");
+    let body = crate::theme::strip_tags(d["body"].as_str().unwrap_or(""));
+    let mut score = 100i64;
+    let mut issues: Vec<String> = Vec::new();
+    let mut hit = |pts: i64, msg: &str, issues: &mut Vec<String>| {
+        score -= pts; issues.push(msg.to_string());
+    };
+    let seo_title = seo["title"].as_str().unwrap_or("");
+    if seo_title.is_empty() && title.chars().count() > 60 {
+        hit(10, "标题过长（>60 字）且未设 SEO 标题", &mut issues);
+    }
+    if seo_title.is_empty() {
+        hit(5, "未设 SEO 标题（用默认标题）", &mut issues);
+    }
+    let desc = seo["description"].as_str().unwrap_or("");
+    if desc.is_empty() {
+        hit(15, "缺 SEO 描述", &mut issues);
+    } else if desc.chars().count() < 50 || desc.chars().count() > 160 {
+        hit(5, "SEO 描述长度不在 50–160 字", &mut issues);
+    }
+    if seo["ogImage"].as_str().unwrap_or("").is_empty()
+        && d["image"].as_str().unwrap_or("").is_empty()
+        && d["cover"].as_str().unwrap_or("").is_empty() {
+        hit(10, "缺 OG 分享图", &mut issues);
+    }
+    if body.chars().count() < 300 {
+        hit(15, "正文过短（<300 字），AI 引擎难以引用", &mut issues);
+    }
+    // GEO：FAQ / 数据 / 结论先行
+    let faq_n = seo["faq"].as_array().map(|f| f.len()).unwrap_or(0);
+    if faq_n == 0 {
+        hit(15, "无 FAQ（GEO：AI 问答引用率最高的结构）", &mut issues);
+    }
+    if !body.chars().any(|c| c.is_ascii_digit()) {
+        hit(10, "正文无具体数据（GEO：可引用事实不足）", &mut issues);
+    }
+    if d["excerpt"].as_str().unwrap_or("").is_empty() && desc.is_empty() {
+        hit(10, "缺摘要/结论句（GEO：首段应直接给结论）", &mut issues);
+    }
+    (score.max(0), issues)
+}
+
+fn seo_audit(db: &Json) -> Json {
+    let mut items: Vec<Json> = arr(db, "entries").into_iter()
+        .filter(|e| e["status"] == "published" && e["trashedAt"].is_null()
+            && e["postType"] != "site_settings" && e["postType"] != "author")
+        .map(|e| {
+            let (score, issues) = seo_check(&e);
+            json!({"id": e["id"], "postType": e["postType"], "slug": e["slug"],
+                   "locale": e["locale"], "title": entry_title(&e),
+                   "score": score, "issues": issues,
+                   "url": format!("/{}/{}", e["postType"].as_str().unwrap_or(""),
+                                  e["slug"].as_str().unwrap_or(""))})
+        }).collect();
+    items.sort_by_key(|i| i["score"].as_i64().unwrap_or(0));
+    let avg = if items.is_empty() { 0.0 } else {
+        items.iter().map(|i| i["score"].as_i64().unwrap_or(0) as f64).sum::<f64>()
+            / items.len() as f64
+    };
+    json!({"average": (avg * 10.0).round() / 10.0, "total": items.len(), "items": items})
+}
+
 /// 任务队列：持久化在 db.jobs，后台线程周期处理（webhook 重试等）。
 pub fn enqueue_job(db: &mut Json, kind: &str, payload: Json, run_at: i64) {
     if db["jobs"].is_null() { db["jobs"] = json!([]); }
@@ -1489,6 +1698,237 @@ async fn admin(
                 }
                 _ => return fail(400, "bad_credentials", "当前密码不正确"),
             }
+        }
+        ("GET", [p, id, s2]) if p == "plugins" && s2 == "settings" => {
+            let Some(schema) = cms.kernel.settings_schema(id) else {
+                return fail(404, "not_found", "插件无设置页");
+            };
+            let db = cms.db.lock().unwrap();
+            let mut values = json!({});
+            if let Some(fields) = schema["fields"].as_array() {
+                for f in fields {
+                    let key = f["key"].as_str().unwrap_or("");
+                    values[key] = if db["kv"][id]["settings"][key].is_null() {
+                        f["default"].clone()
+                    } else { db["kv"][id]["settings"][key].clone() };
+                }
+            }
+            return ok(json!({"plugin": id, "schema": schema, "values": values}));
+        }
+        ("PUT", [p, id, s2]) if p == "plugins" && s2 == "settings" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let Some(schema) = cms.kernel.settings_schema(id) else {
+                return fail(404, "not_found", "插件无设置页");
+            };
+            let mut db = cms.db.lock().unwrap();
+            if db["kv"][id].is_null() { db["kv"][id] = json!({}); }
+            if db["kv"][id]["settings"].is_null() { db["kv"][id]["settings"] = json!({}); }
+            // 只接受 schema 声明的字段（类型粗校验）
+            if let Some(fields) = schema["fields"].as_array() {
+                for f in fields {
+                    let key = f["key"].as_str().unwrap_or("");
+                    let v = &body["values"][key];
+                    if v.is_null() { continue; }
+                    let ok_type = match f["type"].as_str().unwrap_or("string") {
+                        "number" => v.is_number(),
+                        "boolean" => v.is_boolean(),
+                        _ => v.is_string(),
+                    };
+                    if ok_type {
+                        db["kv"][id]["settings"][key] = v.clone();
+                    }
+                }
+            }
+            audit(&mut db, &auth.actor, "plugin.settings", id, "");
+            return ok(json!({"plugin": id, "values": db["kv"][id]["settings"]}));
+        }
+        ("GET", [p, s2]) if p == "seo" && s2 == "audit" => {
+            let db = cms.db.lock().unwrap();
+            return ok(seo_audit(&db));
+        }
+        ("POST", [p, s2]) if p == "seo" && s2 == "generate" => {
+            if let Err(r) = auth.require("content:write") { return r; }
+            let entry_id = body["entryId"].as_i64().unwrap_or(0);
+            let (entry, provider) = {
+                let db = cms.db.lock().unwrap();
+                (arr(&db, "entries").into_iter().find(|e| e["id"] == entry_id),
+                 crate::ai::active_provider(&db, body["providerId"].as_str()))
+            };
+            let Some(entry) = entry else {
+                return fail(404, "not_found", "条目不存在");
+            };
+            let d = if entry["publishedData"].is_object() {
+                entry["publishedData"].clone()
+            } else { entry["draftData"].clone() };
+            let title = d["title"].as_str().unwrap_or("").to_string();
+            let body_text = crate::theme::strip_tags(d["body"].as_str().unwrap_or(""));
+            let locale = entry["locale"].as_str().unwrap_or("zh-CN").to_string();
+            let fallback = json!({
+                "title": title.chars().take(60).collect::<String>(),
+                "description": body_text.chars().take(150).collect::<String>(),
+                "faq": [
+                    {"q": format!("{title} 适合谁？"), "a": "（占位：配置 AI 服务商后一键生成真实 FAQ）"},
+                    {"q": "如何询价？", "a": "通过页面询盘表单或 WhatsApp 联系我们，一个工作日内回复。"}
+                ]});
+            let (seo, source_kind) = if let Some(provider) = provider {
+                let messages = json!([
+                    {"role": "system", "content": format!(
+                        "你是外贸站 SEO/GEO 专家。用 {locale} 为内容生成：title（≤60字）、description（50-160字，含核心卖点与数据）、faq（3-5 条真实买家问题，答案具体含数据）。只输出 JSON {{\"title\":.. \"description\":.. \"faq\":[{{\"q\":.. \"a\":..}}]}}。")},
+                    {"role": "user", "content": format!("标题：{title}\n正文：{}", body_text.chars().take(3000).collect::<String>())}]);
+                match crate::ai::chat(&provider, &messages).await {
+                    Ok(r) => {
+                        {
+                            let mut db = cms.db.lock().unwrap();
+                            crate::ai::record_usage(&mut db, &r, "seo.generate");
+                        }
+                        let cleaned = r.text.trim()
+                            .trim_start_matches("```json").trim_start_matches("```")
+                            .trim_end_matches("```").trim().to_string();
+                        match serde_json::from_str::<Json>(&cleaned) {
+                            Ok(v) if v["title"].is_string() => (v, "llm"),
+                            _ => (fallback, "mock"),
+                        }
+                    }
+                    Err(_) => (fallback, "mock"),
+                }
+            } else { (fallback, "mock") };
+            // 落草稿 seo 字段（审校后随发布生效）
+            let mut db = cms.db.lock().unwrap();
+            if let Some(stored) = db["entries"].as_array_mut().unwrap()
+                .iter_mut().find(|e| e["id"] == entry_id)
+            {
+                if !stored["draftData"].is_object() { stored["draftData"] = json!({}); }
+                let mut merged = stored["draftData"]["seo"].clone();
+                if !merged.is_object() { merged = json!({}); }
+                merged["title"] = seo["title"].clone();
+                merged["description"] = seo["description"].clone();
+                merged["faq"] = seo["faq"].clone();
+                stored["draftData"]["seo"] = merged;
+                stored["updatedAt"] = json!(now());
+            }
+            audit(&mut db, &auth.actor, "seo.generate", &entry_id.to_string(), source_kind);
+            return ok(json!({"seo": seo, "source": source_kind,
+                "note": if source_kind == "mock" {
+                    "未配置 AI 服务商，已生成基础版（标题/描述截取 + 占位 FAQ），配置后可一键重生成"
+                } else { "AI 已生成 SEO/FAQ，存入草稿，发布后生效" }}));
+        }
+        ("GET", [p, s2]) if p == "i18n" && s2 == "coverage" => {
+            let db = cms.db.lock().unwrap();
+            return ok(i18n_coverage(&db));
+        }
+        ("PUT", [p, s2]) if p == "i18n" && s2 == "glossary" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            if db["settings"].is_null() { db["settings"] = json!({}); }
+            db["settings"]["glossary"] = body["glossary"].clone();
+            audit(&mut db, &auth.actor, "i18n.glossary", "i18n", "");
+            return ok(json!({"glossary": db["settings"]["glossary"]}));
+        }
+        ("POST", [p, s2]) if p == "i18n" && s2 == "translate" => {
+            if let Err(r) = auth.require("content:write") { return r; }
+            let source_id = body["sourceId"].as_i64().unwrap_or(0);
+            let target = body["targetLocale"].as_str().unwrap_or("").to_string();
+            if target.is_empty() {
+                return fail(422, "validation_failed", "targetLocale 必填");
+            }
+            // 1) 取源条目与术语表
+            let (source, glossary, provider) = {
+                let db = cms.db.lock().unwrap();
+                let src = arr(&db, "entries").into_iter().find(|e| e["id"] == source_id);
+                (src, db["settings"]["glossary"].clone(),
+                 crate::ai::active_provider(&db, body["providerId"].as_str()))
+            };
+            let Some(source) = source else {
+                return fail(404, "not_found", "源条目不存在");
+            };
+            let src_data = if source["publishedData"].is_object() {
+                source["publishedData"].clone()
+            } else { source["draftData"].clone() };
+            // 2) AI 翻译文本字段（无服务商走标注占位稿）
+            let text_fields = ["title", "excerpt", "body", "name", "bio", "tagline"];
+            let mut payload = json!({});
+            for f in text_fields {
+                if let Some(v) = src_data[f].as_str().filter(|s| !s.is_empty()) {
+                    payload[f] = json!(v);
+                }
+            }
+            let (translated, source_kind) = if let Some(provider) = provider {
+                let glossary_note = if glossary.is_object() && !glossary.as_object().unwrap().is_empty() {
+                    format!("术语表（必须遵守）：{}。", glossary)
+                } else { String::new() };
+                let messages = json!([
+                    {"role": "system", "content": format!(
+                        "你是外贸网站专业译者。把 JSON 中每个字段的值翻译为 {target}，保持 HTML 标签与结构不变，品牌名/型号/SKU 不译。{glossary_note}只输出翻译后的 JSON 对象，不要解释。")},
+                    {"role": "user", "content": payload.to_string()}]);
+                match crate::ai::chat(&provider, &messages).await {
+                    Ok(r) => {
+                        {
+                            let mut db = cms.db.lock().unwrap();
+                            crate::ai::record_usage(&mut db, &r, "i18n.translate");
+                        }
+                        let cleaned = r.text.trim()
+                            .trim_start_matches("```json").trim_start_matches("```")
+                            .trim_end_matches("```").trim().to_string();
+                        match serde_json::from_str::<Json>(&cleaned) {
+                            Ok(v) if v.is_object() => (v, "llm"),
+                            _ => (payload.clone(), "mock"),
+                        }
+                    }
+                    Err(_) => (payload.clone(), "mock"),
+                }
+            } else {
+                (payload.clone(), "mock")
+            };
+            // 3) 组装译稿数据：非文本字段原样复制，文本字段替换
+            let mut data = src_data.clone();
+            for f in text_fields {
+                if let Some(v) = translated[f].as_str() {
+                    data[f] = json!(if source_kind == "mock" {
+                        mock_translate(v, &target)
+                    } else { v.to_string() });
+                }
+            }
+            // 4) 落草稿（已存在则更新草稿，绝不直接发布）
+            let mut db = cms.db.lock().unwrap();
+            let existing = arr(&db, "entries").into_iter().find(|e|
+                e["locale"] == target.as_str() && e["postType"] == source["postType"]
+                && e["slug"] == source["slug"] && e["trashedAt"].is_null());
+            let out = if let Some(ex) = existing {
+                if let Some(stored) = db["entries"].as_array_mut().unwrap()
+                    .iter_mut().find(|e| e["id"] == ex["id"])
+                {
+                    stored["draftData"] = data;
+                    stored["status"] = json!("draft");
+                    stored["translatedFromVersion"] = source["version"].clone();
+                    stored["translationSource"] = json!(source_kind);
+                    stored["updatedAt"] = json!(now());
+                    stored.clone()
+                } else { ex }
+            } else {
+                let id = next_id(&mut db);
+                let entry = json!({
+                    "id": id, "siteSlug": source["siteSlug"], "postType": source["postType"],
+                    "slug": source["slug"], "locale": target, "status": "draft",
+                    "draftData": data, "publishedData": null,
+                    "version": 1, "authorId": null,
+                    "translatedFromVersion": source["version"],
+                    "translationSource": source_kind,
+                    "createdAt": now(), "updatedAt": now(), "publishedAt": null,
+                    "scheduledAt": null, "unpublishAt": null, "trashedAt": null,
+                    "versions": []});
+                db["entries"].as_array_mut().unwrap().push(entry.clone());
+                entry
+            };
+            audit(&mut db, &auth.actor, "i18n.translate",
+                  &out["id"].to_string(), &format!("{} -> {target} ({source_kind})", source["slug"].as_str().unwrap_or("")));
+            return ok(json!({"entry": out, "source": source_kind,
+                             "note": if source_kind == "mock" {
+                                 "未配置 AI 服务商，已生成标注占位稿，配置后可一键重译"
+                             } else { "AI 译稿已存为草稿，审校后发布" }}));
+        }
+        ("GET", [p, s2]) if p == "analytics" && s2 == "summary" => {
+            let db = cms.db.lock().unwrap();
+            return ok(analytics_summary(&db));
         }
         ("GET", [p]) if p == "theme" => {
             let db = cms.db.lock().unwrap();

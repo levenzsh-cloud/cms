@@ -21,6 +21,7 @@ const ENTITY_TABLES: &[(&str, &str)] = &[
     ("redirects", "redirects"),
     ("webhooks", "webhooks"),
     ("auditLogs", "audit_logs"),
+    ("analyticsEvents", "analytics_events"),
 ];
 
 const MISC_KEYS: &[&str] = &[

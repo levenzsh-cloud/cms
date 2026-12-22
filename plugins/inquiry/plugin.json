@@ -107,6 +107,55 @@
         "section": "内容",
         "order": 50,
         "page": "inquiry-board"
+      },
+      {
+        "id": "inquiry-stats",
+        "label": "询盘统计",
+        "icon": "chart",
+        "section": "内容",
+        "order": 51,
+        "page": "inquiry-board",
+        "parent": "inquiry"
+      }
+    ],
+    "settings": {
+      "fields": [
+        {
+          "key": "notifyEmail",
+          "label": "新询盘通知邮箱",
+          "type": "string",
+          "default": ""
+        },
+        {
+          "key": "autoReply",
+          "label": "自动回复确认邮件",
+          "type": "boolean",
+          "default": true
+        },
+        {
+          "key": "slaHours",
+          "label": "跟进 SLA（小时）",
+          "type": "number",
+          "default": 24
+        },
+        {
+          "key": "assignMode",
+          "label": "分配方式",
+          "type": "select",
+          "default": "round-robin",
+          "options": [
+            "round-robin",
+            "manual"
+          ]
+        }
+      ]
+    },
+    "widgets": [
+      {
+        "id": "inquiry-widget",
+        "title": "询盘概览",
+        "page": "inquiry-board",
+        "order": 10
       }
     ]
   },

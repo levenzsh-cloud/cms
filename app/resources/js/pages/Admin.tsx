@@ -321,7 +321,66 @@ function FieldEditor({ field, value, onChange, components, postType }: Json) {
 }
 
 /* ---------- 页面：Dashboard / 内容列表 / 编辑器 / 媒体 / Schema ---------- */
-function Dashboard({ schema, go, notify }: Json) {
+function PluginWidget({ pageKey, role, notify }: Json) {
+    const [schema, setSchema] = useState<Json>(null);
+    useEffect(() => {
+        fetch(`/api/page-schema?key=${encodeURIComponent(pageKey)}`)
+            .then((r) => r.json()).then(setSchema).catch(() => {});
+    }, [pageKey]);
+    if (!schema) return <div className="text-sm text-muted-foreground">加载小部件…</div>;
+    return <SchemaPage schema={schema} role={role} notify={notify} />;
+}
+
+function PluginSettings({ pluginId, notify }: Json) {
+    const [data, setData] = useState<Json>(null);
+    const [values, setValues] = useState<Json>({});
+    useEffect(() => {
+        api(`/admin-api/v1/plugins/${pluginId}/settings`).then((d) => {
+            setData(d); setValues(d.values || {});
+        }).catch((e) => notify(e.message));
+    }, [pluginId]);
+    if (!data) return <div className="text-muted-foreground">加载中…</div>;
+    const fields: Json[] = data.schema?.fields || [];
+    const save = async () => {
+        try {
+            const r = await api(`/admin-api/v1/plugins/${pluginId}/settings`, {
+                method: 'PUT', body: { values },
+            });
+            setValues({ ...values, ...r.values });
+            notify('插件设置已保存');
+        } catch (e: Json) { notify(e.message); }
+    };
+    return <div className="space-y-4">
+        <div>
+            <h1 className="text-[26px] font-semibold tracking-tight">插件设置</h1>
+            <p className="mt-1 text-sm text-muted-foreground">{pluginId} · 表单由插件 settings schema 自动生成，插件通过 ctx.kv.get('settings') 读取</p>
+        </div>
+        <div className={`${card} max-w-2xl space-y-4`}>
+            {fields.map((f) => (
+                <div key={f.key}>
+                    <label className={label}>{f.label}</label>
+                    {f.type === 'boolean'
+                        ? <SwitchToggle checked={!!values[f.key]}
+                            onChange={(v: boolean) => setValues({ ...values, [f.key]: v })} />
+                        : f.type === 'select'
+                            ? <SelectBox value={values[f.key] || f.default || ''}
+                                onChange={(v: string) => setValues({ ...values, [f.key]: v })}
+                                options={(f.options || []).map((o: string) => ({ value: o, label: o }))} />
+                            : f.type === 'text'
+                                ? <TextArea rows={3} value={values[f.key] || ''}
+                                    onChange={(e: Json) => setValues({ ...values, [f.key]: e.target.value })} />
+                                : <TextInput type={f.type === 'number' ? 'number' : 'text'}
+                                    value={values[f.key] ?? ''}
+                                    onChange={(e: Json) => setValues({ ...values,
+                                        [f.key]: f.type === 'number' ? Number(e.target.value) : e.target.value })} />}
+                </div>
+            ))}
+            <Btn variant="primary" onClick={save}>保存设置</Btn>
+        </div>
+    </div>;
+}
+
+function Dashboard({ schema, composition, role, go, notify }: Json) {
     const [audit, setAudit] = useState<Json[]>([]);
     const [mediaCount, setMediaCount] = useState(0);
     const [templates, setTemplates] = useState<Json[]>([]);
@@ -363,6 +422,16 @@ function Dashboard({ schema, go, notify }: Json) {
                 </div>
             ))}
         </div>
+        {(composition?.widgets || []).length > 0 && (
+            <div className="grid gap-4 md:grid-cols-2">
+                {composition.widgets.map((w: Json) => (
+                    <div key={w.key} className={card}>
+                        <h2 className="mb-3 text-base font-semibold tracking-tight">{w.title}</h2>
+                        <PluginWidget pageKey={w.page} role={role} notify={notify} />
+                    </div>
+                ))}
+            </div>
+        )}
         <div className={card}>
             <h2 className="mb-1 text-base font-semibold tracking-tight">内容模型</h2><p className="mb-4 text-sm text-muted-foreground">Schema 驱动的集合与单例，点击打开列表或新建条目。</p>
             <div className="grid gap-2 md:grid-cols-2">
@@ -551,6 +620,8 @@ function EntryEditor({ pt, entryId, components, go, notify }: Json) {
                     <FieldEditor key={f.key} field={f} value={data[f.key]} components={components} postType={pt.slug}
                         onChange={(v: Json) => setData({ ...data, [f.key]: v })} />
                 ))}
+                {!isSingleton && !isNew && <SeoFields data={data} setData={setData}
+                    entryId={entryId} notify={notify} reload={load} />}
                 {!isSingleton && <div><label className={label}>Slug</label>
                     <TextInput  value={slug} onChange={(e) => setSlug(e.target.value)} placeholder="留空自动生成" /></div>}
                 <div><label className={label}>修订说明</label>
@@ -1154,6 +1225,247 @@ function Operations({ notify }: Json) {
     </div>;
 }
 
+function SeoFields({ data, setData, entryId, notify, reload }: Json) {
+    const seo = data.seo || {};
+    const set = (patch: Json) => setData({ ...data, seo: { ...seo, ...patch } });
+    const faqText = (seo.faq || []).map((f: Json) => `${f.q}\n${f.a}`).join('\n\n');
+    const [busy, setBusy] = useState(false);
+    const generate = async () => {
+        setBusy(true);
+        try {
+            const r = await api('/admin-api/v1/seo/generate', {
+                method: 'POST', body: { entryId: Number(entryId) },
+            });
+            notify(r.note);
+            await reload();
+        } catch (e: Json) { notify(e.message); } finally { setBusy(false); }
+    };
+    return <div className="rounded-xl border border-border p-4">
+        <div className="mb-3 flex items-center justify-between">
+            <h3 className="font-semibold">SEO / GEO</h3>
+            <Btn onClick={generate} disabled={busy}>{busy ? '生成中…' : 'AI 生成标题/描述/FAQ'}</Btn>
+        </div>
+        <div className="space-y-3">
+            <div><label className={label}>SEO 标题（≤60 字）</label>
+                <TextInput value={seo.title || ''} onChange={(e: Json) => set({ title: e.target.value })}
+                    placeholder="留空用内容标题" /></div>
+            <div><label className={label}>SEO 描述（50–160 字）</label>
+                <TextArea rows={2} value={seo.description || ''}
+                    onChange={(e: Json) => set({ description: e.target.value })} /></div>
+            <div><label className={label}>OG 分享图 URL</label>
+                <TextInput value={seo.ogImage || ''} onChange={(e: Json) => set({ ogImage: e.target.value })} /></div>
+            <div><label className={label}>FAQ（GEO：一组两行，问题/答案，空行分隔）</label>
+                <TextArea rows={5} value={faqText} onChange={(e: Json) => {
+                    const faq = e.target.value.split(/\n\s*\n/).map((block: string) => {
+                        const [q, ...rest] = block.split('\n');
+                        return { q: (q || '').trim(), a: rest.join(' ').trim() };
+                    }).filter((f: Json) => f.q && f.a);
+                    set({ faq });
+                }} /></div>
+        </div>
+    </div>;
+}
+
+function SeoGeo({ notify, go }: Json) {
+    const [data, setData] = useState<Json>(null);
+    const [busy, setBusy] = useState(0);
+    const load = () => api('/admin-api/v1/seo/audit').then(setData).catch((e) => notify(e.message));
+    useEffect(() => { load(); }, []);
+    if (!data) return <div className="text-muted-foreground">加载中…</div>;
+    const generate = async (id: number) => {
+        setBusy(id);
+        try {
+            const r = await api('/admin-api/v1/seo/generate', { method: 'POST', body: { entryId: id } });
+            notify(r.note + '（需到编辑页发布后计入审计）');
+        } catch (e: Json) { notify(e.message); } finally { setBusy(0); }
+    };
+    const scoreColor = (n: number) => n >= 80 ? 'text-emerald-600' : n >= 50 ? 'text-amber-600' : 'text-red-600';
+    return <div className="space-y-4">
+        <div>
+            <h1 className="text-[26px] font-semibold tracking-tight">SEO / GEO</h1>
+            <p className="mt-1 text-sm text-muted-foreground">
+                已发布内容 {data.total} 条 · 平均分 {data.average} · GEO 检查 FAQ/数据/结论句等 AI 引用就绪度；每页另有 .md 纯文本版供 AI 引擎抓取
+            </p>
+        </div>
+        <div className={card}>
+            {(data.items || []).map((it: Json) => (
+                <div key={it.id} className="flex items-start gap-4 border-b border-border py-3 last:border-0">
+                    <div className={`w-12 shrink-0 text-2xl font-semibold tabular-nums ${scoreColor(it.score)}`}>{it.score}</div>
+                    <div className="min-w-0 flex-1">
+                        <div className="font-medium">{it.title}
+                            <span className="ml-2 text-xs text-muted-foreground">{it.postType} · {it.locale} · {it.url}</span></div>
+                        {it.issues.length
+                            ? <ul className="mt-1 space-y-0.5 text-sm text-muted-foreground">
+                                {it.issues.map((x: string) => <li key={x}>· {x}</li>)}</ul>
+                            : <div className="mt-1 text-sm text-emerald-600">无问题</div>}
+                    </div>
+                    <div className="flex shrink-0 gap-2">
+                        <Btn onClick={() => generate(it.id)} disabled={busy === it.id}>
+                            {busy === it.id ? '生成中…' : 'AI 生成'}</Btn>
+                        <Btn onClick={() => go(`edit:${it.postType}:${it.id}`)}>编辑</Btn>
+                    </div>
+                </div>
+            ))}
+        </div>
+    </div>;
+}
+
+function I18n({ notify, go }: Json) {
+    const [data, setData] = useState<Json>(null);
+    const [busy, setBusy] = useState('');
+    const [glossary, setGlossary] = useState('');
+    const load = () => api('/admin-api/v1/i18n/coverage').then((d) => {
+        setData(d);
+        setGlossary(d.glossary && typeof d.glossary === 'object'
+            ? Object.entries(d.glossary).map(([k, v]) => `${k}=${v}`).join('\n') : '');
+    }).catch((e) => notify(e.message));
+    useEffect(() => { load(); }, []);
+    if (!data) return <div className="text-muted-foreground">加载中…</div>;
+    const translate = async (sourceId: number, targetLocale: string) => {
+        setBusy(`${sourceId}-${targetLocale}`);
+        try {
+            const r = await api('/admin-api/v1/i18n/translate', {
+                method: 'POST', body: { sourceId, targetLocale },
+            });
+            notify(r.note || '译稿已生成');
+            await load();
+        } catch (e: Json) { notify(e.message); } finally { setBusy(''); }
+    };
+    const saveGlossary = async () => {
+        const obj: Json = {};
+        glossary.split('\n').forEach((line) => {
+            const i = line.indexOf('=');
+            if (i > 0) obj[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+        });
+        try {
+            await api('/admin-api/v1/i18n/glossary', { method: 'PUT', body: { glossary: obj } });
+            notify('术语表已保存，AI 翻译时自动遵守');
+        } catch (e: Json) { notify(e.message); }
+    };
+    const stateBadge = (state: string) => state === 'translated'
+        ? <Badge>已译</Badge>
+        : state === 'stale' ? <Badge variant="destructive">原文已更新</Badge>
+        : <Badge variant="secondary">缺失</Badge>;
+    return <div className="space-y-4">
+        <div>
+            <h1 className="text-[26px] font-semibold tracking-tight">多语言</h1>
+            <p className="mt-1 text-sm text-muted-foreground">
+                源语言 {data.defaultLocale} · 已发布内容 {data.sourceCount} 条 · AI 译稿先落草稿，审校后发布
+            </p>
+        </div>
+        {(data.rows || []).map((row: Json) => (
+            <div key={row.locale} className={card}>
+                <div className="mb-3 flex items-center justify-between">
+                    <h2 className="font-semibold">{row.locale}</h2>
+                    <span className="text-sm text-muted-foreground">
+                        覆盖率 {row.coverage}% · 已译 {row.translated} · 缺失 {row.missing} · 过期 {row.stale}
+                    </span>
+                </div>
+                <div className="mb-3 h-2 rounded bg-muted">
+                    <div className="h-2 rounded bg-primary/80" style={{ width: `${row.coverage}%` }} />
+                </div>
+                <div>
+                    {(row.items || []).map((it: Json) => (
+                        <div key={it.sourceId} className="flex items-center gap-3 border-b border-border py-2 text-sm last:border-0">
+                            <span className="w-16 shrink-0 text-muted-foreground">{it.postType}</span>
+                            <span className="min-w-0 flex-1 truncate font-medium">{it.title}</span>
+                            {stateBadge(it.state)}
+                            {it.translationStatus && <span className="text-xs text-muted-foreground">{it.translationStatus}</span>}
+                            <Btn onClick={() => translate(it.sourceId, row.locale)}
+                                disabled={busy === `${it.sourceId}-${row.locale}`}>
+                                {busy === `${it.sourceId}-${row.locale}` ? '翻译中…'
+                                    : it.state === 'missing' ? 'AI 翻译' : '重新翻译'}
+                            </Btn>
+                            {it.translationId && <Btn onClick={() => go(`edit:${it.postType}:${it.translationId}`)}>审校</Btn>}
+                        </div>
+                    ))}
+                </div>
+            </div>
+        ))}
+        <div className={card}>
+            <h2 className="mb-1 font-semibold">术语表</h2>
+            <p className="mb-3 text-sm text-muted-foreground">一行一条「原文=译法」，AI 翻译时强制遵守（品牌词、行业术语）。</p>
+            <TextArea value={glossary} onChange={(e: Json) => setGlossary(e.target.value)}
+                rows={4} placeholder={'人体工学椅=ergonomic chair\n升降桌=height-adjustable desk'} />
+            <div className="mt-3"><Btn onClick={saveGlossary}>保存术语表</Btn></div>
+        </div>
+    </div>;
+}
+
+function Analytics({ notify }: Json) {
+    const [data, setData] = useState<Json>(null);
+    useEffect(() => {
+        api('/admin-api/v1/analytics/summary').then(setData).catch((e) => notify(e.message));
+    }, []);
+    if (!data) return <div className="text-muted-foreground">加载中…</div>;
+    const t = data.totals || {};
+    const funnel = [
+        ['访客', t.visitors], ['页面浏览', t.pageviews], ['产品浏览', t.productViews],
+        ['WhatsApp 点击', t.whatsappClicks], ['询盘', t.inquiries],
+    ];
+    const max = Math.max(1, ...funnel.map((f: Json) => f[1] || 0));
+    return <div className="space-y-4">
+        <div>
+            <h1 className="text-[26px] font-semibold tracking-tight">数据与归因</h1>
+            <p className="mt-1 text-sm text-muted-foreground">
+                近 {data.days} 天第一方埋点（数据存本站）· 访客→询盘转化率 {t.conversionRate}%
+            </p>
+        </div>
+        <div className="grid gap-4 md:grid-cols-2">
+            <div className={card}>
+                <h2 className="mb-3 font-semibold">转化漏斗</h2>
+                <div className="space-y-2">
+                    {funnel.map(([label, n]: Json) => (
+                        <div key={label} className="flex items-center gap-3 text-sm">
+                            <span className="w-24 shrink-0 text-muted-foreground">{label}</span>
+                            <div className="h-5 flex-1 rounded bg-muted">
+                                <div className="h-5 rounded bg-primary/80" style={{ width: `${Math.max(2, (n || 0) / max * 100)}%` }} />
+                            </div>
+                            <span className="w-10 text-right font-medium">{n || 0}</span>
+                        </div>
+                    ))}
+                </div>
+            </div>
+            <div className={card}>
+                <h2 className="mb-3 font-semibold">渠道归因</h2>
+                {(data.channels || []).length === 0
+                    ? <p className="text-sm text-muted-foreground">暂无数据。给推广链接加 UTM 参数（如 ?utm_source=google&utm_medium=cpc）即可归因。</p>
+                    : <table className="w-full text-sm">
+                        <thead><tr className="text-left text-muted-foreground">
+                            <th className="py-1 font-medium">渠道</th><th className="font-medium">访客</th>
+                            <th className="font-medium">浏览</th><th className="font-medium">询盘</th></tr></thead>
+                        <tbody>{data.channels.map((c: Json) => (
+                            <tr key={c.channel} className="border-t border-border">
+                                <td className="py-1.5 font-medium">{c.channel}</td>
+                                <td>{c.visitors}</td><td>{c.pageviews}</td>
+                                <td>{c.inquiries > 0 ? <Badge>{c.inquiries}</Badge> : 0}</td>
+                            </tr>))}</tbody>
+                    </table>}
+            </div>
+            <div className={card}>
+                <h2 className="mb-3 font-semibold">热门页面</h2>
+                {(data.topPages || []).map((p: Json) => (
+                    <div key={p.path} className="flex justify-between border-b border-border py-1.5 text-sm last:border-0">
+                        <span className="truncate">{p.path}</span><span className="font-medium">{p.views}</span>
+                    </div>))}
+                {(data.topPages || []).length === 0 && <p className="text-sm text-muted-foreground">暂无数据</p>}
+            </div>
+            <div className={card}>
+                <h2 className="mb-3 font-semibold">最近询盘（带来源）</h2>
+                {(data.recentInquiries || []).map((i: Json) => (
+                    <div key={i.id} className="border-b border-border py-2 text-sm last:border-0">
+                        <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium">{i.name} · {i.country || ''}</span>
+                            <Badge variant="secondary">{i.channel || 'direct'}</Badge>
+                        </div>
+                        <div className="truncate text-muted-foreground">{i.message}</div>
+                    </div>))}
+                {(data.recentInquiries || []).length === 0 && <p className="text-sm text-muted-foreground">暂无询盘</p>}
+            </div>
+        </div>
+    </div>;
+}
+
 function Appearance({ notify }: Json) {
     const [data, setData] = useState<Json>(null);
     const [form, setForm] = useState<Json>({});
@@ -1749,7 +2061,10 @@ export default function Admin(props: Json) {
             label: pt.pluralName, icon: FileText,
         }));
         return [
-            { label: '概览', items: [{ view: 'dashboard', label: 'Dashboard', icon: Gauge }] },
+            { label: '概览', items: [{ view: 'dashboard', label: 'Dashboard', icon: Gauge },
+                { view: 'analytics', label: '数据与归因', icon: BarChart3 },
+                { view: 'i18n', label: '多语言', icon: Globe },
+                { view: 'seo', label: 'SEO / GEO', icon: Gauge }] },
             { label: '内容', items: [...content,
                 { view: 'media', label: '媒体库', icon: ImageIcon },
                 { view: 'schema', label: '内容模型', icon: Layers }] },
@@ -1767,17 +2082,34 @@ export default function Admin(props: Json) {
                 { view: 'account', label: '账号', icon: UserRound }] },
         ];
     }, [schema]);
-    // 插件一级菜单（contributes.menus）：按 section 合并进侧边栏，order 排序
+    // 插件菜单（contributes.menus）：一级 + 子菜单（parent）+ 设置子项，合并进侧边栏
     const mergedSections = useMemo(() => {
-        const sections = navSections.map((sec) => ({ label: sec.label, items: [...sec.items] }));
-        for (const m of composition?.menus || []) {
-            const item = {
+        const sections = navSections.map((sec) => ({ label: sec.label, items: [...sec.items] as Json[] }));
+        const menus = [...(composition?.menus || [])].sort((a: Json, b: Json) => (a.order ?? 50) - (b.order ?? 50));
+        const topLevel = menus.filter((m: Json) => !m.parent);
+        const children = menus.filter((m: Json) => m.parent);
+        const push = (section: string, item: Json) => {
+            const sec = sections.find((x) => x.label === section);
+            if (sec) sec.items.push(item);
+            else sections.push({ label: section, items: [item] });
+        };
+        for (const m of topLevel) {
+            push(m.section || '插件', {
                 view: `plugin:${m.page}`, label: m.label,
                 icon: pluginIcons[m.icon] || Puzzle, order: m.order ?? 50,
-            };
-            const sec = sections.find((x) => x.label === (m.section || '插件'));
-            if (sec) sec.items.push(item as Json);
-            else sections.push({ label: m.section || '插件', items: [item as Json] });
+            });
+            for (const c of children.filter((x: Json) => x.plugin === m.plugin && x.parent === m.id)) {
+                push(m.section || '插件', {
+                    view: `plugin:${c.page}`, label: c.label, child: true,
+                    icon: pluginIcons[c.icon] || Puzzle, order: c.order ?? 50,
+                });
+            }
+            if ((composition?.pluginSettings || []).includes(m.plugin)) {
+                push(m.section || '插件', {
+                    view: `plugin-settings:${m.plugin}`, label: '设置', child: true,
+                    icon: SettingsIcon, order: 99,
+                });
+            }
         }
         return sections;
     }, [navSections, composition]);
@@ -1790,12 +2122,15 @@ export default function Admin(props: Json) {
     </>;
 
     const renderView = () => {
+        if (view.startsWith('plugin-settings:')) {
+            return <PluginSettings pluginId={view.slice(16)} notify={notify} />;
+        }
         if (view.startsWith('plugin:')) {
             const pageKey = view.slice(7);
             const menu = (composition?.menus || []).find((m: Json) => m.page === pageKey);
             return <PluginPage pageKey={pageKey} title={menu?.label || '插件'} role={role} notify={notify} />;
         }
-        if (view === 'dashboard') return <Dashboard schema={schema} go={setView} notify={notify} />;
+        if (view === 'dashboard') return <Dashboard schema={schema} composition={composition} role={role} go={setView} notify={notify} />;
         if (view.startsWith('content:')) {
             const pt = schema?.postTypes?.find((p: Json) => p.slug === view.slice(8));
             return pt ? <ContentList pt={pt} go={setView} notify={notify} /> : <div>模型不存在</div>;
@@ -1816,12 +2151,15 @@ export default function Admin(props: Json) {
             case 'visibility': return <Visibility notify={notify} />;
             case 'operations': return <Operations notify={notify} />;
             case 'appearance': return <Appearance notify={notify} />;
+            case 'analytics': return <Analytics notify={notify} />;
+            case 'i18n': return <I18n notify={notify} go={setView} />;
+            case 'seo': return <SeoGeo notify={notify} go={setView} />;
             case 'settings': return <Settings notify={notify} reloadSchema={reloadSchema} />;
             case 'account': return <Account user={user} notify={notify} />;
             case 'plugins': return <Plugins composition={composition} role={role} notify={notify}
                 refreshComposition={refreshComposition} />;
             case 'ai': return <AiGenerate role={role} notify={notify} />;
-            default: return <Dashboard schema={schema} go={setView} notify={notify} />;
+            default: return <Dashboard schema={schema} composition={composition} role={role} go={setView} notify={notify} />;
         }
     };
 
@@ -1854,7 +2192,7 @@ export default function Admin(props: Json) {
                                     const Icon = it.icon;
                                     const active = view === it.view;
                                     return <button key={it.view} onClick={() => setView(it.view)}
-                                        className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-sm transition-colors ${active
+                                        className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-sm transition-colors ${(it as Json).child ? 'pl-9' : ''} ${active
                                             ? 'bg-sidebar-accent font-medium text-sidebar-accent-foreground shadow-[inset_0_0_0_1px_var(--sidebar-border)]'
                                             : 'text-foreground/70 hover:bg-sidebar-accent/60 hover:text-foreground'}`}>
                                         <Icon className={`size-4 shrink-0 ${active ? 'text-primary' : 'text-muted-foreground'}`} />

@@ -290,6 +290,15 @@ pub async fn build_asset(request: Request) -> Response {
 pub async fn frontend(request: Request) -> Response {
     let path = request.path().trim_start_matches('/').to_string();
     let db = cms().db.lock().unwrap().clone();
+    // Markdown twin（GEO）：/product/{slug}.md
+    if path.ends_with(".md") {
+        return match crate::theme::render_markdown(&db, &path) {
+            Some(md) => (StatusCode::OK, md).into_response()
+                .with_header("content-type", "text/markdown; charset=utf-8")
+                .with_header("cache-control", "public, max-age=60"),
+            None => (StatusCode::NOT_FOUND, "not found").into_response(),
+        };
+    }
     let (status, html) = crate::theme::render_frontend(&db, &path);
     let code = if status == 404 { StatusCode::NOT_FOUND } else { StatusCode::OK };
     (code, html).into_response()
@@ -329,11 +338,59 @@ pub async fn inquiry(request: Request) -> Response {
             "id": id, "name": name, "email": email, "company": get("company"),
             "country": get("country"), "message": message,
             "locale": get("locale"), "page": get("page"),
+            "attribution": body["attribution"].clone(),
+            "channel": crate::full::channel_of(
+                body["attribution"]["lastTouch"]["utm"]["source"].as_str().unwrap_or(""),
+                body["attribution"]["lastTouch"]["referrer"].as_str().unwrap_or("")),
             "source": "website-form", "status": "new",
             "createdAt": crate::full::now(),
         }));
     }
     cms.save();
     (StatusCode::OK, json!({"ok": true}).to_string()).into_response()
+        .with_header("content-type", "application/json")
+}
+
+/// POST /collect —— 第一方埋点采集（pageview/product_view/whatsapp_click）
+pub async fn collect(request: Request) -> Response {
+    let body: Value = request.json().unwrap_or_else(|_| json!({}));
+    let event = body["event"].as_str().unwrap_or("");
+    if !["pageview", "product_view", "whatsapp_click", "inquiry_start"].contains(&event) {
+        return (StatusCode::UNPROCESSABLE_ENTITY, "unknown event").into_response();
+    }
+    let cms = cms();
+    {
+        let mut db = cms.db.lock().unwrap();
+        if db["analyticsEvents"].is_null() {
+            db["analyticsEvents"] = json!([]);
+        }
+        let id = crate::full::next_id_pub(&mut db);
+        let utm = json!({
+            "source": body["utm"]["source"].as_str().unwrap_or(""),
+            "medium": body["utm"]["medium"].as_str().unwrap_or(""),
+            "campaign": body["utm"]["campaign"].as_str().unwrap_or(""),
+            "term": body["utm"]["term"].as_str().unwrap_or(""),
+            "content": body["utm"]["content"].as_str().unwrap_or(""),
+        });
+        db["analyticsEvents"].as_array_mut().unwrap().push(json!({
+            "id": id, "event": event,
+            "path": body["path"].as_str().unwrap_or("/"),
+            "locale": body["locale"].as_str().unwrap_or(""),
+            "referrer": body["referrer"].as_str().unwrap_or(""),
+            "utm": utm,
+            "visitor": body["visitor"].as_str().unwrap_or(""),
+            "session": body["session"].as_str().unwrap_or(""),
+            "at": crate::full::now(),
+        }));
+        // 保留最近 20000 条
+        if let Some(events) = db["analyticsEvents"].as_array_mut() {
+            if events.len() > 20000 {
+                let drop = events.len() - 20000;
+                events.drain(..drop);
+            }
+        }
+    }
+    cms.save();
+    (StatusCode::OK, "{\"ok\":true}").into_response()
         .with_header("content-type", "application/json")
 }

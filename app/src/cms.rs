@@ -571,6 +571,17 @@ kernel.audit("kernel", "route.reject",
 &format!("{}/{} 工具 {} 不是本插件工具", manifest.id, route.path, route.tool), false);
 }
 }
+if let Some(schema) = &manifest.contributes.settings {
+ctx.register_settings(schema.clone());
+}
+for widget in &manifest.contributes.widgets {
+if valid_pages.contains(&widget.page) {
+ctx.register_widget(widget.clone());
+} else {
+kernel.audit("kernel", "widget.reject",
+&format!("{}/{} 页面 {} 不存在或未通过校验", manifest.id, widget.id, widget.page), false);
+}
+}
 let sandbox = sandbox.clone();
 ctx.effect("sandbox-process", move || sandbox.kill_blocking());
 Ok(())

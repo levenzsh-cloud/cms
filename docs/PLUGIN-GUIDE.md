@@ -114,3 +114,12 @@ module.exports = {
 后台「AI 服务商」页的「AI 生成插件」可以聊天生成整个插件：生成的
 manifest 同样可以声明菜单和路由，走静态检查 → 沙箱试运行 →
 逐能力审批 → 热安装，和手写插件同权同约束。AI 是作者，不是特权通道。
+
+## 子菜单 / 设置页 / Dashboard 小部件
+
+- **子菜单**：`contributes.menus` 条目加 `"parent": "<父菜单 id>"`（本插件内），侧边栏缩进显示在父菜单下。
+- **设置页**：`contributes.settings = {fields:[{key,label,type,default,options?}]}`，
+  type 支持 string/text/number/boolean/select。宿主自动生成表单并在插件菜单下加「设置」子项；
+  值存插件 KV，插件里 `ctx.kv.get('settings')` 读取。保存时只接受 schema 声明字段并做类型校验。
+- **小部件**：`contributes.widgets = [{id,title,page,order}]`，page 指向本插件 Schema 页，
+  Dashboard 自动渲染为卡片。禁用插件时菜单/子菜单/设置/小部件一并撤销（effect 账本）。
