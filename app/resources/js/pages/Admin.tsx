@@ -74,6 +74,16 @@ function fmtTime(ts: number) {
     return new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false });
 }
 
+function relTime(ts: number) {
+    if (!ts) return '—';
+    const diff = Math.floor(Date.now() / 1000) - ts;
+    if (diff < 60) return '刚刚';
+    if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
+    if (diff < 86400 * 30) return `${Math.floor(diff / 86400)} 天前`;
+    return new Date(ts * 1000).toLocaleDateString('zh-CN');
+}
+
 /* ---------- Schema UI 渲染器（插件页面 / AI 生成页面） ---------- */
 function resolve(v: Json, scope: Json): Json {
     if (typeof v === 'string' && v.startsWith('$')) {
@@ -360,10 +370,19 @@ function FieldEditor({ field, value, onChange, components, postType, entryId }: 
             api(`${apiBase}/media`).then((d) => setMedia(d.items || [])).catch(() => {});
         }
     }, [ty]);
+    const textLen = typeof value === 'string'
+        ? (ty === 'rich_html' ? value.replace(/<[^>]+>/g, '') : value).length : null;
+    const maxLen = field.maxLength || field.validation?.maxLength || null;
     const wrap = (el: Json) => (
         <div>
-            <label className={label}>{field.label}{field.required && <span className="text-red-500"> *</span>}
-                <span className="ml-2 text-xs font-normal text-muted-foreground">{field.key} · {ty}</span></label>
+            <div className="flex items-baseline justify-between gap-2">
+                <label className={label}>{field.label}{field.required && <span className="text-red-500"> *</span>}
+                    <span className="ml-2 text-xs font-normal text-muted-foreground">{field.key} · {ty}</span></label>
+                {textLen !== null && ['string', 'text', 'rich_html', 'markdown', 'slug'].includes(ty) &&
+                    <span className={`shrink-0 text-xs tabular-nums ${maxLen && textLen > maxLen
+                        ? 'font-medium text-destructive' : 'text-muted-foreground'}`}>
+                        {textLen}{maxLen ? ` / ${maxLen}` : ''} 字</span>}
+            </div>
             {el}
             {field.instruction && <p className="mt-1 text-xs text-muted-foreground">AI 指引：{field.instruction}</p>}
         </div>
@@ -615,11 +634,81 @@ function Dashboard({ schema, composition, role, go, notify }: Json) {
     </div>;
 }
 
+const COMMON_LOCALES: [string, string][] = [
+    ['zh-CN', '简体中文'], ['zh-TW', '繁體中文'], ['en', 'English'], ['ja', '日本語'],
+    ['ko', '한국어'], ['de', 'Deutsch'], ['fr', 'Français'], ['es', 'Español'],
+    ['pt', 'Português'], ['it', 'Italiano'], ['nl', 'Nederlands'], ['ru', 'Русский'],
+    ['ar', 'العربية'], ['hi', 'हिन्दी'], ['vi', 'Tiếng Việt'], ['th', 'ไทย'],
+    ['id', 'Bahasa Indonesia'], ['tr', 'Türkçe'], ['pl', 'Polski'], ['sv', 'Svenska'],
+];
+const localeName = (code: string) =>
+    COMMON_LOCALES.find(([c]) => c === code)?.[1] || code;
+
+/// 编辑器语言切换（参考 OvertCMS）：同 slug 译文互跳，缺失语言一键 AI 翻译
+function LocaleSwitcher({ pt, entry, go, notify }: Json) {
+    const [site, setSite] = useState<Json>(null);
+    const [siblings, setSiblings] = useState<Json[]>([]);
+    const [busy, setBusy] = useState('');
+    useEffect(() => { api(apiBase).then(setSite).catch(() => {}); }, []);
+    useEffect(() => {
+        if (!entry?.slug) return;
+        api(`${apiBase}/collections/${pt.slug}/entries?status=all&q=`)
+            .then((d) => setSiblings((d.items || []).filter((e: Json) => e.slug === entry.slug)))
+            .catch(() => {});
+    }, [pt.slug, entry?.slug, entry?.id]);
+    if (!site || !entry) return null;
+    const locales: string[] = site.locales?.length ? site.locales : [site.defaultLocale || 'zh-CN'];
+    if (locales.length < 2) return null;
+    const translate = async (target: string) => {
+        setBusy(target);
+        try {
+            const r = await api('/admin-api/v1/i18n/translate', {
+                method: 'POST', body: { sourceId: entry.id, targetLocale: target },
+            });
+            notify(r.note || '译稿已生成');
+            if (r.entry?.id) go(`edit:${pt.slug}:${r.entry.id}`);
+        } catch (e: Json) { notify(e.message); } finally { setBusy(''); }
+    };
+    return <div className={card}>
+        <h3 className="mb-3 font-semibold">语言版本</h3>
+        <div className="space-y-1.5">
+            {locales.map((loc) => {
+                const sib = siblings.find((e) => e.locale === loc);
+                const current = entry.locale === loc;
+                return <div key={loc}
+                    className={`flex items-center gap-2 rounded-lg px-2.5 py-2 text-sm ${current ? 'bg-primary/10 font-medium' : 'hover:bg-muted/60'}`}>
+                    <span className={`h-2 w-2 shrink-0 rounded-full ${!sib ? 'bg-muted-foreground/30'
+                        : sib.status === 'published' ? 'bg-emerald-500' : 'bg-amber-500'}`} />
+                    <span className="min-w-0 flex-1 truncate">
+                        {localeName(loc)}
+                        <span className="ml-1.5 text-xs text-muted-foreground">{loc}</span>
+                        {loc === site.defaultLocale &&
+                            <span className="ml-1.5 text-xs text-muted-foreground">默认</span>}
+                    </span>
+                    {current
+                        ? <span className="text-xs text-muted-foreground">编辑中</span>
+                        : sib
+                            ? <Btn onClick={() => go(`edit:${pt.slug}:${sib.id}`)}>切换</Btn>
+                            : <Btn disabled={busy === loc} onClick={() => translate(loc)}>
+                                {busy === loc ? '翻译中…' : 'AI 翻译'}</Btn>}
+                </div>;
+            })}
+        </div>
+        <p className="mt-2 text-xs text-muted-foreground">绿点已发布 · 黄点草稿 · 灰点未翻译</p>
+    </div>;
+}
+
 function ContentList({ pt, go, notify }: Json) {
     const [status, setStatus] = useState('all');
+    const [localeFilter, setLocaleFilter] = useState('all');
+    const [siteLocales, setSiteLocales] = useState<string[]>([]);
     const [q, setQ] = useState('');
+    useEffect(() => {
+        api(apiBase).then((d) => setSiteLocales(d.locales || [])).catch(() => {});
+    }, []);
     const [items, setItems] = useState<Json[]>([]);
     const [selected, setSelected] = useState<Set<number>>(new Set());
+    const [menuId, setMenuId] = useState<number | null>(null);
     const load = useCallback(async () => {
         const params = new URLSearchParams({ status, q });
         const d = await api(`${apiBase}/collections/${pt.slug}/entries?${params}`);
@@ -646,7 +735,10 @@ function ContentList({ pt, go, notify }: Json) {
     return <div className="space-y-4">
         <div className="flex items-center justify-between">
             <div>
-                <h1 className="text-[26px] font-semibold tracking-tight">{pt.pluralName}</h1>
+                <h1 className="flex items-center gap-2 text-[26px] font-semibold tracking-tight">
+                    {pt.pluralName}
+                    <Badge variant="secondary">{items.length}</Badge>
+                </h1>
                 <p className="mt-1 text-sm text-muted-foreground">{pt.instruction || `${pt.slug} · ${pt.fields?.length ?? 0} 个字段`}</p>
             </div>
             <Btn variant="primary" onClick={() => go(`edit:${pt.slug}:new`)}>+ 新建{pt.singularName}</Btn>
@@ -656,6 +748,10 @@ function ContentList({ pt, go, notify }: Json) {
                 items={[['all', '全部'], ['draft', '草稿'], ['scheduled', '定时'], ['published', '已发布'], ['archived', '已归档'], ['trashed', '回收站']]
                     .map(([v, t]) => ({ value: v, label: t }))} />
             <TextInput className="max-w-56" placeholder="搜索…" value={q} onChange={(e) => setQ(e.target.value)} />
+            {siteLocales.length > 1 && <div className="w-44"><SelectBox ariaLabel="语言筛选" value={localeFilter}
+                onChange={setLocaleFilter}
+                options={[{ value: 'all', label: '全部语言' },
+                    ...siteLocales.map((l) => ({ value: l, label: `${localeName(l)} ${l}` }))]} /></div>}
             {selected.size > 0 && <>
                 <span className="text-sm text-muted-foreground">已选 {selected.size}</span>
                 {['publish', 'unpublish', 'archive', 'restore'].map((a) =>
@@ -666,30 +762,66 @@ function ContentList({ pt, go, notify }: Json) {
             <table className="w-full text-sm">
                 <thead><tr className="border-b text-left ">
                     <th className="p-3"><Check ariaLabel="全选" onChange={(checked: boolean) => setSelected(checked ? new Set(items.map((i) => i.id)) : new Set())} /></th>
-                    <th className="p-3">标题</th><th className="p-3">Slug</th><th className="p-3">状态</th>
-                    <th className="p-3">语言</th><th className="p-3">更新</th><th className="p-3">操作</th></tr></thead>
+                    <th className="p-3">标题</th><th className="p-3">状态</th>
+                    <th className="p-3">语言</th><th className="p-3">更新</th><th className="p-3 text-right">操作</th></tr></thead>
                 <tbody>
-                    {items.map((e) => <tr key={e.id} className="border-b last:border-0 ">
+                    {items.filter((e) => localeFilter === 'all' || e.locale === localeFilter).map((e) => <tr key={e.id} className="border-b last:border-0 ">
                         <td className="p-3"><Check ariaLabel="选择条目" checked={selected.has(e.id)} onChange={(checked: boolean) => {
                             const next = new Set(selected);
                             checked ? next.add(e.id) : next.delete(e.id);
                             setSelected(next);
                         }} /></td>
-                        <td className="p-3 font-medium">{e.title}{e.hasUnpublishedChanges && <span className="ml-2 text-xs text-amber-600">未发布修改</span>}</td>
-                        <td className="p-3 text-muted-foreground">{e.slug}</td>
+                        <td className="p-3">
+                            <button type="button" className="font-medium hover:text-primary hover:underline"
+                                onClick={() => go(`edit:${pt.slug}:${e.id}`)}>{e.title}</button>
+                            {e.hasUnpublishedChanges && <span className="ml-2 text-xs text-amber-600">未发布修改</span>}
+                            <div className="mt-0.5 flex items-center gap-2 text-xs text-muted-foreground">
+                                <span className="font-mono">/{e.slug}</span>
+                                {siteLocales.length > 1 && <span className="inline-flex items-center gap-1"
+                                    title={siteLocales.map((l) => {
+                                        const sib = items.find((x) => x.slug === e.slug && x.locale === l);
+                                        return `${localeName(l)}：${!sib ? '未翻译' : sib.status === 'published' ? '已发布' : '草稿'}`;
+                                    }).join(' · ')}>
+                                    {siteLocales.map((l) => {
+                                        const sib = items.find((x) => x.slug === e.slug && x.locale === l);
+                                        return <span key={l} className={`h-1.5 w-1.5 rounded-full ${!sib
+                                            ? 'bg-muted-foreground/30'
+                                            : sib.status === 'published' ? 'bg-emerald-500' : 'bg-amber-500'}`} />;
+                                    })}
+                                </span>}
+                            </div>
+                        </td>
                         <td className="p-3">{statusBadge(e.status)}</td>
-                        <td className="p-3">{e.locale}</td>
-                        <td className="p-3 text-muted-foreground">{fmtTime(e.updatedAt)}</td>
-                        <td className="p-3"><div className="flex flex-wrap gap-1">
-                            <Btn onClick={() => go(`edit:${pt.slug}:${e.id}`)}>编辑</Btn>
-                            {e.status !== 'published' && e.status !== 'trashed' &&
-                                <Btn onClick={() => act(e.id, 'publish')}>发布</Btn>}
-                            {e.status === 'published' && <Btn onClick={() => act(e.id, 'unpublish')}>下线</Btn>}
-                            {e.status === 'trashed'
-                                ? <><Btn onClick={() => act(e.id, 'restore')}>恢复</Btn>
-                                    <Btn variant="danger" onClick={() => act(e.id, 'purge')}>永久删除</Btn></>
-                                : <Btn onClick={() => act(e.id, 'trash')}>回收站</Btn>}
-                        </div></td>
+                        <td className="p-3"><Badge variant="secondary">{localeName(e.locale)} · {e.locale}</Badge></td>
+                        <td className="p-3 text-muted-foreground" title={fmtTime(e.updatedAt)}>{relTime(e.updatedAt)}</td>
+                        <td className="p-3 text-right">
+                            <div className="relative inline-flex items-center gap-1">
+                                <Btn onClick={() => go(`edit:${pt.slug}:${e.id}`)}>编辑</Btn>
+                                <Btn aria-label="更多操作" onClick={() => setMenuId(menuId === e.id ? null : e.id)}>···</Btn>
+                                {menuId === e.id && <>
+                                    <button type="button" aria-label="关闭菜单"
+                                        className="fixed inset-0 z-10 cursor-default"
+                                        onClick={() => setMenuId(null)} />
+                                    <div className="absolute right-0 top-full z-20 mt-1 w-36 rounded-lg border bg-popover p-1 text-left shadow-md">
+                                        {e.status !== 'published' && e.status !== 'trashed' &&
+                                            <button type="button" className="block w-full rounded px-2.5 py-1.5 text-sm hover:bg-muted"
+                                                onClick={() => { setMenuId(null); act(e.id, 'publish'); }}>发布</button>}
+                                        {e.status === 'published' &&
+                                            <button type="button" className="block w-full rounded px-2.5 py-1.5 text-sm hover:bg-muted"
+                                                onClick={() => { setMenuId(null); act(e.id, 'unpublish'); }}>下线</button>}
+                                        {e.status === 'trashed'
+                                            ? <>
+                                                <button type="button" className="block w-full rounded px-2.5 py-1.5 text-sm hover:bg-muted"
+                                                    onClick={() => { setMenuId(null); act(e.id, 'restore'); }}>恢复</button>
+                                                <button type="button" className="block w-full rounded px-2.5 py-1.5 text-sm text-destructive hover:bg-muted"
+                                                    onClick={() => { setMenuId(null); act(e.id, 'purge'); }}>永久删除</button>
+                                            </>
+                                            : <button type="button" className="block w-full rounded px-2.5 py-1.5 text-sm text-destructive hover:bg-muted"
+                                                onClick={() => { setMenuId(null); act(e.id, 'trash'); }}>移入回收站</button>}
+                                    </div>
+                                </>}
+                            </div>
+                        </td>
                     </tr>)}
                     {!items.length && <tr><td colSpan={8} className="p-6 text-center text-muted-foreground">暂无内容</td></tr>}
                 </tbody>
@@ -753,10 +885,30 @@ function EntryEditor({ pt, entryId, components, go, notify }: Json) {
             prompt('预览链接（1 小时有效）', `${location.origin}${r.previewUrl}`);
         } catch (e: Json) { notify(e.message); }
     };
+    const dirty = entry ? JSON.stringify(data) !== JSON.stringify(entry.draftData || {}) : false;
+    const entryTitle = data.title || data.name || entry?.title || (isNew ? `新建${pt.singularName}` : pt.singularName);
     return <div className="space-y-4">
-        <div className="flex items-center justify-between">
-            <h1 className="text-[26px] font-semibold tracking-tight">{isNew ? `新建${pt.singularName}` : `编辑${pt.singularName}`}</h1>
-            {!isSingleton && <Btn onClick={() => go(`content:${pt.slug}`)}>← 返回列表</Btn>}
+        <div className="sticky top-0 z-10 -mx-1 flex flex-wrap items-center gap-3 border-b bg-background/90 px-1 py-3 backdrop-blur">
+            <nav className="flex min-w-0 items-center gap-1.5 text-sm text-muted-foreground">
+                {!isSingleton && <>
+                    <button type="button" className="hover:text-foreground"
+                        onClick={() => go(`content:${pt.slug}`)}>内容</button>
+                    <span>/</span>
+                    <button type="button" className="hover:text-foreground"
+                        onClick={() => go(`content:${pt.slug}`)}>{pt.pluralName}</button>
+                    <span>/</span>
+                </>}
+                <span className="max-w-64 truncate font-medium text-foreground">{entryTitle}</span>
+            </nav>
+            {entry && statusBadge(entry.status || 'draft')}
+            {dirty && <span className="inline-flex items-center gap-1 text-xs text-amber-600">
+                <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />未保存</span>}
+            <div className="ml-auto flex items-center gap-2">
+                {!isSingleton && <Btn onClick={() => go(`content:${pt.slug}`)}>← 返回列表</Btn>}
+                <Btn onClick={() => save()}>保存草稿</Btn>
+                <Btn variant="primary" onClick={() => save('publish')}>
+                    {entry?.status === 'published' ? '重新发布' : '发布'}</Btn>
+            </div>
         </div>
         <div className="grid gap-4 lg:grid-cols-[1fr_300px]">
             <div className={`${card} space-y-4`}>
@@ -773,17 +925,18 @@ function EntryEditor({ pt, entryId, components, go, notify }: Json) {
                     <TextInput  value={message} onChange={(e) => setMessage(e.target.value)} placeholder="本次修改说明（进版本历史）" /></div>
             </div>
             <div className="space-y-4">
+                {!isSingleton && !isNew && entry &&
+                    <LocaleSwitcher pt={pt} entry={entry} go={go} notify={notify} />}
                 <div className={card}>
                     <h3 className="mb-3 font-semibold">发布</h3>
                     {entry && <div className="mb-3 space-y-1 text-sm text-muted-foreground">
                         <div>状态：{statusBadge(entry.status || 'draft')}</div>
                         <div>版本：v{entry.version ?? 0} · ETag {entry.etag}</div>
+                        <div>更新时间：{fmtTime(entry.updatedAt)}</div>
                         <div>发布时间：{fmtTime(entry.publishedAt)}</div>
                         {entry.hasUnpublishedChanges && <div className="text-amber-600">有未发布修改</div>}
                     </div>}
                     <div className="flex flex-col gap-2">
-                        <Btn onClick={() => save()}>保存草稿</Btn>
-                        <Btn variant="primary" onClick={() => save('publish')}>发布</Btn>
                         {!isSingleton && <>
                             <Btn onClick={() => save('schedule')}>定时发布（+1h）</Btn>
                             {!isNew && <>
@@ -1847,6 +2000,39 @@ function Settings({ notify, reloadSchema }: Json) {
             <div className="md:col-span-2"><label className={label}>站点 Instruction（给 AI）</label>
                 <TextArea rows={2} value={site.instruction || ''}
                     onChange={(e) => setSite({ ...site, instruction: e.target.value })} /></div>
+        </div>
+        <div className={card}>
+            <h2 className="mb-1 font-semibold">站点语言</h2>
+            <p className="mb-3 text-sm text-muted-foreground">
+                前台按语言前缀路由（默认语言无前缀，其余 /{'{locale}'}/），编辑器内可切换语言版本。
+            </p>
+            <div className="flex flex-wrap gap-2">
+                {(site.locales || []).map((loc: string) => (
+                    <span key={loc} className="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-sm">
+                        {localeName(loc)} <span className="text-xs text-muted-foreground">{loc}</span>
+                        {loc === site.defaultLocale
+                            ? <Badge>默认</Badge>
+                            : <>
+                                <button type="button" className="text-xs text-primary hover:underline"
+                                    onClick={() => setSite({ ...site, defaultLocale: loc })}>设为默认</button>
+                                <button type="button" aria-label={`移除 ${loc}`}
+                                    className="text-muted-foreground hover:text-destructive"
+                                    onClick={() => setSite({ ...site,
+                                        locales: (site.locales || []).filter((l: string) => l !== loc) })}>×</button>
+                            </>}
+                    </span>
+                ))}
+            </div>
+            <div className="mt-3 flex flex-wrap gap-2">
+                <div className="w-56"><SelectBox ariaLabel="添加语言" value=""
+                    onChange={(v: string) => {
+                        if (v && !(site.locales || []).includes(v))
+                            setSite({ ...site, locales: [...(site.locales || []), v] });
+                    }}
+                    options={[{ value: '', label: '+ 添加语言…' },
+                        ...COMMON_LOCALES.filter(([c]) => !(site.locales || []).includes(c))
+                            .map(([c, n]) => ({ value: c, label: `${n} ${c}` }))]} /></div>
+            </div>
         </div>
         <Btn variant="primary" onClick={async () => {
             setSite(await api(apiBase, { method: 'PATCH', body: site })); notify('已保存');
