@@ -38,7 +38,13 @@ reference/           MVP-0 Node 协议参考实现（历史）
 
 ## 运行
 
-需要 Rust ≥ 1.99、Node ≥ 22。
+需要 Rust ≥ 1.99、Node ≥ 22。一条命令（构建后端+前端、补 `.env`/`APP_KEY`、启动）：
+
+```bash
+./scripts/dev.sh                 # http://localhost:8000
+```
+
+手动等价步骤：
 
 ```bash
 cargo build --workspace          # 内核 + 插件宿主 + 应用
