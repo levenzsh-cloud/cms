@@ -134,13 +134,38 @@ pub fn sha256_hex(input: &str) -> String {
     h.iter().map(|x| format!("{x:08x}")).collect()
 }
 
-fn hash_password(salt: &str, password: &str) -> String {
-    // 迭代哈希（生产应换 Argon2id，接口已隔离）
+/// Argon2id 密码哈希（PHC 字符串，自带盐与参数）。
+fn hash_password(_salt: &str, password: &str) -> String {
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    use rand_core::OsRng;
+    let salt = SaltString::generate(&mut OsRng);
+    argon2::Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .unwrap_or_default()
+}
+
+/// 验证密码：新 Argon2id PHC；旧迭代 SHA-256 仍可验（登录成功后自动升级）。
+fn verify_password(user: &Json, password: &str) -> bool {
+    use argon2::password_hash::{PasswordHash, PasswordVerifier};
+    let stored = user["passwordHash"].as_str().unwrap_or("");
+    if stored.starts_with("$argon2") {
+        return PasswordHash::new(stored)
+            .map(|h| argon2::Argon2::default()
+                .verify_password(password.as_bytes(), &h).is_ok())
+            .unwrap_or(false);
+    }
+    // 旧格式：salt + 10000 轮 SHA-256
+    let salt = user["salt"].as_str().unwrap_or("");
     let mut cur = format!("{salt}:{password}");
     for _ in 0..10_000 {
         cur = sha256_hex(&cur);
     }
-    cur
+    cur == stored
+}
+
+fn password_needs_rehash(user: &Json) -> bool {
+    !user["passwordHash"].as_str().unwrap_or("").starts_with("$argon2id$")
 }
 
 pub fn slugify(s: &str) -> String {
@@ -567,6 +592,11 @@ fn fire_webhooks(db: &mut Json, site: &str, event: &str, payload: &Json) {
                 "id": did, "event": event, "status": status, "detail": detail,
                 "at": now(), "attempts": 1, "payload": payload}));
         }
+        if status != "delivered" {
+            enqueue_job(db, "webhook.retry", json!({
+                "webhookId": hook["id"], "url": url, "body": body,
+                "event": event, "data": payload}), now() + 60);
+        }
     }
 }
 
@@ -607,6 +637,122 @@ fn push_version(e: &mut Json, actor: &str, message: &str) {
     e["versions"].as_array_mut().unwrap().push(json!({
         "version": v, "at": now(), "actor": actor, "message": message,
         "data": data, "status": status}));
+}
+
+pub fn media_dir() -> std::path::PathBuf {
+    if let Ok(d) = std::env::var("CMS_MEDIA_DIR") {
+        return std::path::PathBuf::from(d);
+    }
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("storage/media")
+}
+
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut table = [255u8; 256];
+    for (i, c) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        .iter().enumerate() { table[*c as usize] = i as u8; }
+    let mut out = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0;
+    for &c in input.as_bytes() {
+        if c == b'=' { break; }
+        let v = table[c as usize];
+        if v == 255 { continue; }
+        buf = (buf << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// dataUrl -> 磁盘文件，返回公开 URL。非 base64 dataUrl 返回 None（走旧逻辑）。
+fn store_media_file(data_url: &str, filename: &str, sha: &str) -> Option<String> {
+    let comma = data_url.find(',')?;
+    if !data_url[..comma].contains(";base64") {
+        return None;
+    }
+    let bytes = base64_decode(&data_url[comma + 1..])?;
+    let safe: String = filename.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || ".-_".contains(c) { c } else { '-' })
+        .collect();
+    let name = format!("{}-{safe}", &sha[..16.min(sha.len())]);
+    let dir = media_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    std::fs::write(dir.join(&name), bytes).ok()?;
+    Some(format!("/media-files/{name}"))
+}
+
+/// 任务队列：持久化在 db.jobs，后台线程周期处理（webhook 重试等）。
+pub fn enqueue_job(db: &mut Json, kind: &str, payload: Json, run_at: i64) {
+    if db["jobs"].is_null() { db["jobs"] = json!([]); }
+    let id = next_id(db);
+    db["jobs"].as_array_mut().unwrap().push(json!({
+        "id": id, "kind": kind, "payload": payload, "runAt": run_at,
+        "attempts": 0, "status": "pending", "createdAt": now()}));
+}
+
+/// 处理到期任务；返回是否有变更（调用方负责落盘）。
+pub fn process_due_jobs(db: &mut Json) -> bool {
+    apply_schedules(db);
+    if db["jobs"].is_null() { db["jobs"] = json!([]); }
+    let t = now();
+    let due: Vec<Json> = arr(db, "jobs").into_iter()
+        .filter(|j| j["status"] == "pending" && j["runAt"].as_i64().unwrap_or(0) <= t)
+        .collect();
+    let mut changed = !due.is_empty();
+    for job in due {
+        let mut ok = true;
+        let mut detail = String::new();
+        if job["kind"] == "webhook.retry" {
+            let url = job["payload"]["url"].as_str().unwrap_or("");
+            let body = job["payload"]["body"].as_str().unwrap_or("");
+            let (status, d) = http_post(url, body);
+            ok = status == "delivered";
+            detail = d;
+            // 回写投递记录
+            let did = next_id(db);
+            if let Some(stored) = db["webhooks"].as_array_mut().unwrap()
+                .iter_mut().find(|w| w["id"] == job["payload"]["webhookId"])
+            {
+                if stored["deliveries"].is_null() { stored["deliveries"] = json!([]); }
+                stored["deliveries"].as_array_mut().unwrap().push(json!({
+                    "id": did, "event": job["payload"]["event"], "status": status,
+                    "detail": detail, "at": now(),
+                    "attempts": job["attempts"].as_i64().unwrap_or(0) + 2,
+                    "payload": job["payload"]["data"]}));
+            }
+        }
+        if let Some(stored) = db["jobs"].as_array_mut().unwrap()
+            .iter_mut().find(|j| j["id"] == job["id"])
+        {
+            let attempts = stored["attempts"].as_i64().unwrap_or(0) + 1;
+            stored["attempts"] = json!(attempts);
+            if ok {
+                stored["status"] = json!("done");
+            } else if attempts >= 5 {
+                stored["status"] = json!("dead");
+            } else {
+                // 指数退避：1m / 5m / 25m / 2h
+                let backoff = [60, 300, 1500, 7200][(attempts as usize - 1).min(3)];
+                stored["runAt"] = json!(now() + backoff);
+            }
+            stored["lastDetail"] = json!(detail);
+        }
+        changed = true;
+    }
+    // 清理已完成任务（保留最近 100 条）
+    if let Some(jobs) = db["jobs"].as_array_mut() {
+        let done = jobs.iter().filter(|j| j["status"] == "done").count();
+        if done > 100 {
+            let mut kept_done = 0;
+            jobs.retain(|j| {
+                if j["status"] == "done" { kept_done += 1; kept_done > done - 100 } else { true }
+            });
+        }
+    }
+    changed
 }
 
 /// 定时发布/下线惰性生效（每次读前扫一遍）
@@ -1184,16 +1330,44 @@ async fn admin(
             let password = body["password"].as_str().unwrap_or("");
             let user = arr(&db, "users").into_iter()
                 .find(|u| u["email"] == email && u["status"] == "active");
+            // 登录限流：连续失败 5 次锁定 15 分钟（按账号，持久化在用户记录）
+            if let Some(u) = &user {
+                if u["lockedUntil"].as_i64().unwrap_or(0) > now() {
+                    return fail(429, "locked", "失败次数过多，账号已临时锁定，请稍后再试");
+                }
+            }
             match user {
-                Some(u) if hash_password(u["salt"].as_str().unwrap_or(""), password)
-                    == u["passwordHash"].as_str().unwrap_or("") =>
-                {
+                Some(u) if verify_password(&u, password) => {
+                    if let Some(stored) = db["users"].as_array_mut().unwrap()
+                        .iter_mut().find(|x| x["id"] == u["id"])
+                    {
+                        stored["failedLogins"] = json!(0);
+                        stored["lockedUntil"] = json!(0);
+                        if password_needs_rehash(&u) {
+                            stored["passwordHash"] = json!(hash_password("", password));
+                            stored["salt"] = json!("");
+                        }
+                    }
                     let token = rand_hex(32);
                     db["sessions"].as_array_mut().unwrap().push(json!({
                         "tokenHash": sha256_hex(&token), "userId": u["id"],
                         "createdAt": now(), "expiresAt": now() + 7 * 86400}));
                     audit(&mut db, &format!("user:{email}"), "auth.login", "session", "");
                     return ok(json!({"token": token, "user": public_user(&u)}));
+                }
+                Some(u) => {
+                    if let Some(stored) = db["users"].as_array_mut().unwrap()
+                        .iter_mut().find(|x| x["id"] == u["id"])
+                    {
+                        let fails = stored["failedLogins"].as_i64().unwrap_or(0) + 1;
+                        stored["failedLogins"] = json!(fails);
+                        if fails >= 5 {
+                            stored["lockedUntil"] = json!(now() + 900);
+                            stored["failedLogins"] = json!(0);
+                        }
+                    }
+                    audit(&mut db, &format!("user:{email}"), "auth.login_failed", "session", "");
+                    return fail(401, "bad_credentials", "邮箱或密码不正确");
                 }
                 _ => return fail(401, "bad_credentials", "邮箱或密码不正确"),
             }
@@ -1304,8 +1478,7 @@ async fn admin(
             let stored = db["users"].as_array_mut().unwrap()
                 .iter_mut().find(|u| u["id"] == uid);
             match stored {
-                Some(u) if hash_password(u["salt"].as_str().unwrap_or(""), current)
-                    == u["passwordHash"].as_str().unwrap_or("") =>
+                Some(u) if verify_password(&u, current) =>
                 {
                     let salt = rand_hex(16);
                     u["salt"] = json!(salt);
@@ -1445,7 +1618,7 @@ async fn admin(
                 "pluginRuntime": "Lumen (sandbox process)",
                 "planes": ["admin", "agent", "delivery", "mcp"],
                 "storage": cms.storage.describe(),
-                "mediaStorage": "local dataUrl",
+                "mediaStorage": "local disk (/media-files/)",
                 "auth": {"password": true, "mfa": false, "passkey": false, "oidc": false},
                 "ai": {"providersConfigured": cms.db.lock().unwrap()["aiSettings"]["providers"].as_array().map(|a| a.len()).unwrap_or(0)},
                 "collab": false
@@ -2519,13 +2692,17 @@ fn media_api(
                 out["deduplicated"] = json!(true);
                 return ok(out);
             }
+            // 文件落盘：dataUrl 解码写入媒体目录，url 指向 /media-files/（不再把大文件塞进 DB）
+            let (stored_url, stored_data_url) = store_media_file(data_url, &filename, &sha)
+                .map(|u| (u, ""))
+                .unwrap_or_else(|| (body["url"].as_str().unwrap_or("").to_string(), data_url));
             let id = next_id(&mut db);
             let item = json!({
                 "id": id, "siteSlug": site, "filename": filename, "mimeType": mime,
                 "kind": kind, "byteSize": byte_size,
                 "width": body["width"], "height": body["height"],
-                "url": body["url"].as_str().unwrap_or(""),
-                "dataUrl": data_url,
+                "url": stored_url,
+                "dataUrl": stored_data_url,
                 "alt": body["alt"].as_str().unwrap_or(""),
                 "caption": body["caption"].as_str().unwrap_or(""),
                 "title": body["title"].as_str().unwrap_or(""),

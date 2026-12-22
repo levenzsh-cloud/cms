@@ -77,6 +77,22 @@ db: db.clone(),
 storage,
 };
 cms.save();
+// 后台任务线程：定时发布/下线 + webhook 重试队列（30s 周期）
+{
+let db = cms.db.clone();
+let storage = cms.storage.clone();
+std::thread::spawn(move || loop {
+std::thread::sleep(std::time::Duration::from_secs(30));
+let changed = {
+let mut guard = db.lock().unwrap();
+crate::full::process_due_jobs(&mut guard)
+};
+if changed {
+let snapshot = db.lock().unwrap().clone();
+storage.save(&snapshot);
+}
+});
+}
 cms.register_bundles();
 cms.load_sandbox_plugins();
 cms.restore_generated_plugins();

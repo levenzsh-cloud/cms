@@ -8,6 +8,7 @@ pub fn routes(route: &mut Router) {
     route.post("/mcp", cms::mcp);
     // 插件路由（contributes.routes）：/p/{pluginId}/{path}
     route.get("/p/{*path}", cms::plugin_route);
+    route.get("/media-files/{*path}", cms::media_file);
     route.post("/p/{*path}", cms::plugin_route);
     for prefix in ["/admin-api/v1", "/agent/v1", "/delivery/v1"] {
         route.get(&format!("{prefix}/{{*path}}"), cms::plane);

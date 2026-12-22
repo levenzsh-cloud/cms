@@ -230,3 +230,28 @@ pub async fn plugin_route(request: Request) -> Response {
         Err(e) => (StatusCode::FORBIDDEN, e).into_response(),
     }
 }
+
+/// GET /media-files/{name} —— 媒体文件静态服务（落盘存储，防路径穿越，长缓存）
+pub async fn media_file(request: Request) -> Response {
+    let path = request.path().to_string();
+    let name = path.trim_start_matches("/media-files/").trim_start_matches("media-files/");
+    if name.is_empty() || name.contains('/') || name.contains("..") {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    let file = crate::full::media_dir().join(name);
+    match std::fs::read(&file) {
+        Ok(bytes) => {
+            let ct = match name.rsplit('.').next().unwrap_or("").to_lowercase().as_str() {
+                "png" => "image/png", "jpg" | "jpeg" => "image/jpeg",
+                "gif" => "image/gif", "webp" => "image/webp", "svg" => "image/svg+xml",
+                "avif" => "image/avif", "mp4" => "video/mp4", "webm" => "video/webm",
+                "mp3" => "audio/mpeg", "pdf" => "application/pdf",
+                _ => "application/octet-stream",
+            };
+            (StatusCode::OK, bytes).into_response()
+                .with_header("content-type", ct)
+                .with_header("cache-control", "public, max-age=31536000, immutable")
+        }
+        Err(_) => (StatusCode::NOT_FOUND, "not found").into_response(),
+    }
+}

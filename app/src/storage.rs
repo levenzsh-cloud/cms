@@ -25,7 +25,7 @@ const ENTITY_TABLES: &[(&str, &str)] = &[
 
 const MISC_KEYS: &[&str] = &[
     "organization", "kv", "settings", "generatedPages", "sessions",
-    "invitations", "operations", "schemaVersions", "nextId", "aiSettings", "generatedPlugins",
+    "invitations", "operations", "schemaVersions", "nextId", "aiSettings", "generatedPlugins", "jobs",
 ];
 
 pub enum Storage {
@@ -90,11 +90,13 @@ impl Storage {
         )];
         for (_, table) in ENTITY_TABLES {
             out.push(format!(
-                "CREATE TABLE IF NOT EXISTS {table} (id {int} PRIMARY KEY, site_slug TEXT, slug TEXT, status TEXT, data {data_ty} NOT NULL)"
+                "CREATE TABLE IF NOT EXISTS {table} (id {int} PRIMARY KEY, site_slug TEXT, slug TEXT, status TEXT, hash TEXT, data {data_ty} NOT NULL)"
             ));
             out.push(format!(
                 "CREATE INDEX IF NOT EXISTS idx_{table}_site ON {table} (site_slug)"
             ));
+            // 旧库补 hash 列（增量写入用）；已存在时报错忽略
+            out.push(format!("ALTER TABLE {table} ADD COLUMN hash TEXT"));
         }
         out.push("CREATE INDEX IF NOT EXISTS idx_entries_type_status ON entries (slug, status)".into());
         out
@@ -125,6 +127,10 @@ impl Storage {
             })
             .collect();
         (misc, tables)
+    }
+
+    fn row_hash(item: &Json) -> String {
+        crate::full::sha256_hex(&item.to_string())
     }
 
     fn row_cols(item: &Json) -> (i64, Option<String>, Option<String>, Option<String>) {
@@ -287,18 +293,39 @@ impl Storage {
                     rusqlite::params![misc.to_string(), now],
                 );
                 for (table, items) in &tables {
-                    let _ = tx.execute(&format!("DELETE FROM {table}"), []);
-                    let mut stmt = match tx.prepare(&format!(
-                        "INSERT INTO {table}(id,site_slug,slug,status,data) VALUES(?1,?2,?3,?4,?5)"
-                    )) {
-                        Ok(s) => s,
-                        Err(_) => continue,
+                    // 增量写入：只 upsert 变化行、删除消失行（不再整表重写）
+                    let existing: std::collections::HashMap<i64, String> = {
+                        let mut stmt = match tx.prepare(&format!("SELECT id, hash FROM {table}")) {
+                            Ok(s) => s,
+                            Err(_) => continue,
+                        };
+                        let rows = stmt.query_map([], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default()))
+                        });
+                        match rows {
+                            Ok(rs) => rs.filter_map(|r| r.ok()).collect(),
+                            Err(_) => Default::default(),
+                        }
                     };
+                    let mut keep = std::collections::HashSet::new();
                     for item in items {
                         let (id, site, slug, status) = Self::row_cols(item);
-                        let _ = stmt.execute(rusqlite::params![
-                            id, site, slug, status, item.to_string()
-                        ]);
+                        keep.insert(id);
+                        let hash = Self::row_hash(item);
+                        if existing.get(&id) == Some(&hash) {
+                            continue;
+                        }
+                        let _ = tx.execute(
+                            &format!("INSERT INTO {table}(id,site_slug,slug,status,hash,data) VALUES(?1,?2,?3,?4,?5,?6) \
+                                      ON CONFLICT(id) DO UPDATE SET site_slug=excluded.site_slug, slug=excluded.slug, \
+                                      status=excluded.status, hash=excluded.hash, data=excluded.data"),
+                            rusqlite::params![id, site, slug, status, hash, item.to_string()],
+                        );
+                    }
+                    for id in existing.keys() {
+                        if !keep.contains(id) {
+                            let _ = tx.execute(&format!("DELETE FROM {table} WHERE id=?1"), [id]);
+                        }
                     }
                 }
                 if let Err(e) = tx.commit() {
@@ -325,15 +352,33 @@ impl Storage {
                     &[&misc, &now],
                 );
                 for (table, items) in &tables {
-                    let _ = tx.execute(&format!("DELETE FROM {table}"), &[]);
+                    let existing: std::collections::HashMap<i64, String> = tx
+                        .query(&format!("SELECT id, hash FROM {table}"), &[])
+                        .map(|rs| rs.iter().map(|r| {
+                            (r.get::<_, i64>(0), r.get::<_, Option<String>>(1).unwrap_or_default())
+                        }).collect())
+                        .unwrap_or_default();
+                    let mut keep = std::collections::HashSet::new();
                     for item in items {
                         let (id, site, slug, status) = Self::row_cols(item);
+                        keep.insert(id);
+                        let hash = Self::row_hash(item);
+                        if existing.get(&id) == Some(&hash) {
+                            continue;
+                        }
                         let _ = tx.execute(
                             &format!(
-                                "INSERT INTO {table}(id,site_slug,slug,status,data) VALUES($1,$2,$3,$4,$5)"
+                                "INSERT INTO {table}(id,site_slug,slug,status,hash,data) VALUES($1,$2,$3,$4,$5,$6) \
+                                 ON CONFLICT(id) DO UPDATE SET site_slug=excluded.site_slug, slug=excluded.slug, \
+                                 status=excluded.status, hash=excluded.hash, data=excluded.data"
                             ),
-                            &[&id, &site, &slug, &status, item],
+                            &[&id, &site, &slug, &status, &hash, item],
                         );
+                    }
+                    for id in existing.keys() {
+                        if !keep.contains(id) {
+                            let _ = tx.execute(&format!("DELETE FROM {table} WHERE id=$1"), &[id]);
+                        }
                     }
                 }
                 if let Err(e) = tx.commit() {
