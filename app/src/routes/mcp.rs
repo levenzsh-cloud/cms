@@ -11,6 +11,8 @@ pub fn routes(route: &mut Router) {
     route.get("/media-files/{*path}", cms::media_file);
     route.post("/inquiry", cms::inquiry);
     route.post("/collect", cms::collect);
+    route.get("/forms/{slug}", cms::form_page);
+    route.post("/forms/{slug}/submit", cms::form_submit);
     route.post("/p/{*path}", cms::plugin_route);
     for prefix in ["/admin-api/v1", "/agent/v1", "/delivery/v1"] {
         route.get(&format!("{prefix}/{{*path}}"), cms::plane);

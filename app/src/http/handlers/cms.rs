@@ -396,3 +396,113 @@ pub async fn collect(request: Request) -> Response {
     (StatusCode::OK, "{\"ok\":true}").into_response()
         .with_header("content-type", "application/json")
 }
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// GET /forms/{slug} —— 公开表单页（可 iframe 嵌入任意网站）
+pub async fn form_page(request: Request) -> Response {
+    let slug = request.path().trim_start_matches("/forms/").to_string();
+    let cms = cms();
+    let form = {
+        let db = cms.db.lock().unwrap();
+        db["forms"].as_array().cloned().unwrap_or_default()
+            .into_iter().find(|f| f["slug"] == slug && f["enabled"] != false)
+    };
+    let Some(form) = form else {
+        return (StatusCode::NOT_FOUND, "form not found").into_response();
+    };
+    let mut fields_html = String::new();
+    for f in form["fields"].as_array().cloned().unwrap_or_default() {
+        let key = esc(f["key"].as_str().unwrap_or(""));
+        let label = esc(f["label"].as_str().unwrap_or(&key));
+        let req = if f["required"] == true { " required" } else { "" };
+        let star = if f["required"] == true { " *" } else { "" };
+        let input = match f["type"].as_str().unwrap_or("text") {
+            "textarea" => format!("<textarea name=\"{key}\" rows=4{req}></textarea>"),
+            "select" => {
+                let opts: String = f["options"].as_array().cloned().unwrap_or_default()
+                    .iter().map(|o| {
+                        let o = esc(o.as_str().unwrap_or(""));
+                        format!("<option>{o}</option>")
+                    }).collect();
+                format!("<select name=\"{key}\"{req}><option value=\"\"></option>{opts}</select>")
+            }
+            "checkbox" => format!("<input type=\"checkbox\" name=\"{key}\" value=\"yes\">"),
+            t => format!("<input type=\"{}\" name=\"{key}\"{req}>",
+                if ["email", "tel", "number", "date", "url"].contains(&t) { t } else { "text" }),
+        };
+        fields_html += &format!(
+            "<label>{label}{star}{input}</label>");
+    }
+    let name = esc(form["name"].as_str().unwrap_or("表单"));
+    let desc = esc(form["description"].as_str().unwrap_or(""));
+    let html = format!(r#"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>{name}</title>
+<style>body{{font-family:system-ui,sans-serif;max-width:560px;margin:40px auto;padding:0 20px;color:#18181b}}
+label{{display:block;margin:14px 0;font-size:14px;font-weight:500}}
+input,textarea,select{{display:block;width:100%;margin-top:6px;padding:9px 12px;border:1px solid #d4d4d8;border-radius:8px;font-size:14px;box-sizing:border-box}}
+button{{background:#4f46e5;color:#fff;border:0;padding:10px 22px;border-radius:8px;font-size:14px;cursor:pointer}}
+.hp{{position:absolute;left:-9999px}}#msg{{margin-top:14px;font-size:14px}}</style></head>
+<body><h1 style="font-size:24px">{name}</h1><p style="color:#71717a">{desc}</p>
+<form id="f">{fields_html}<input class="hp" name="_hp" tabindex="-1" autocomplete="off">
+<button type="submit">提交</button><div id="msg"></div></form>
+<script>document.getElementById('f').addEventListener('submit',async e=>{{e.preventDefault();
+const data=Object.fromEntries(new FormData(e.target).entries());
+data.page=document.referrer||location.href;
+const r=await fetch(location.pathname+'/submit',{{method:'POST',headers:{{'content-type':'application/json'}},body:JSON.stringify(data)}});
+const d=await r.json().catch(()=>({{}}));
+document.getElementById('msg').textContent=r.ok?(d.message||'提交成功'):(d.message||'提交失败，请检查必填项');
+if(r.ok)e.target.reset();}});</script></body></html>"#);
+    (StatusCode::OK, html).into_response()
+        .with_header("content-type", "text/html; charset=utf-8")
+}
+
+/// POST /forms/{slug}/submit —— 公开提交（蜜罐防垃圾 + 必填校验）
+pub async fn form_submit(request: Request) -> Response {
+    let slug = request.path().trim_start_matches("/forms/")
+        .trim_end_matches("/submit").to_string();
+    let body: Value = request.json().unwrap_or_else(|_| json!({}));
+    // 蜜罐：机器人填了隐藏字段，假装成功
+    if !body["_hp"].as_str().unwrap_or("").is_empty() {
+        return (StatusCode::OK, json!({"ok": true}).to_string()).into_response()
+            .with_header("content-type", "application/json");
+    }
+    let cms = cms();
+    let mut db = cms.db.lock().unwrap();
+    let Some(form) = db["forms"].as_array().cloned().unwrap_or_default()
+        .into_iter().find(|f| f["slug"] == slug && f["enabled"] != false) else {
+        return (StatusCode::NOT_FOUND, json!({"message": "表单不存在"}).to_string())
+            .into_response().with_header("content-type", "application/json");
+    };
+    let mut data = json!({});
+    for f in form["fields"].as_array().cloned().unwrap_or_default() {
+        let key = f["key"].as_str().unwrap_or("");
+        let val = body[key].as_str().unwrap_or("").trim().to_string();
+        if f["required"] == true && val.is_empty() {
+            return (StatusCode::UNPROCESSABLE_ENTITY,
+                json!({"message": format!("{} 必填", f["label"].as_str().unwrap_or(key))}).to_string())
+                .into_response().with_header("content-type", "application/json");
+        }
+        if f["type"] == "email" && !val.is_empty() && !val.contains('@') {
+            return (StatusCode::UNPROCESSABLE_ENTITY,
+                json!({"message": "邮箱格式不正确"}).to_string())
+                .into_response().with_header("content-type", "application/json");
+        }
+        data[key] = json!(val.chars().take(5000).collect::<String>());
+    }
+    if db["formSubmissions"].is_null() { db["formSubmissions"] = json!([]); }
+    let id = crate::full::next_id_pub(&mut db);
+    db["formSubmissions"].as_array_mut().unwrap().push(json!({
+        "id": id, "formSlug": slug, "data": data,
+        "page": body["page"].as_str().unwrap_or(""),
+        "status": "new", "createdAt": crate::full::now(),
+    }));
+    let msg = form["successMessage"].as_str().unwrap_or("提交成功").to_string();
+    drop(db);
+    cms.save();
+    (StatusCode::OK, json!({"ok": true, "message": msg}).to_string()).into_response()
+        .with_header("content-type", "application/json")
+}

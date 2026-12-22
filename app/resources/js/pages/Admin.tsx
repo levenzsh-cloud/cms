@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Component, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
     Btn, Check, CommandPalette, SelectBox, SwitchToggle, TabsBar, TextArea,
     TextInput, Toasts, btnCls, cardCls, dangerCls, inputCls, labelCls,
@@ -67,6 +67,22 @@ function statusBadge(s: string) {
     const names: Json = { published: '已发布', draft: '草稿', scheduled: '定时', archived: '已归档', trashed: '回收站' };
     return <span className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium ${colors[s] || 'bg-muted text-muted-foreground'}`}>
         <span className="size-1.5 rounded-full bg-current opacity-70" />{names[s] || s}</span>;
+}
+
+/// 单页崩溃不拖垮整个后台：显示错误 + 重试，切页自动重置（key=view）
+class PageErrorBoundary extends Component<Json, Json> {
+    state = { error: null as Json };
+    static getDerivedStateFromError(error: Json) { return { error }; }
+    render() {
+        if (this.state.error) return <div className="rounded-xl border border-destructive/40 bg-destructive/5 p-6">
+            <h2 className="font-semibold text-destructive">这个页面出错了</h2>
+            <p className="mt-1 break-all text-sm text-muted-foreground">
+                {String(this.state.error?.message || this.state.error)}</p>
+            <button type="button" className="mt-4 rounded-md border px-3 py-1.5 text-sm hover:bg-muted"
+                onClick={() => this.setState({ error: null })}>重试</button>
+        </div>;
+        return this.props.children;
+    }
 }
 
 function fmtTime(ts: number) {
@@ -561,18 +577,25 @@ function Dashboard({ schema, composition, role, go, notify }: Json) {
         { label: 'Agent 接入', value: 'MCP', icon: Bot, hint: '/mcp · /agent/v1' },
     ];
     return <div className="space-y-6">
-        <div>
-            <h1 className="text-[26px] font-semibold tracking-tight">Dashboard</h1>
-            <p className="mt-1 text-sm text-muted-foreground">内容、媒体与 AI Agent 的运行概览。</p>
+        <div className="flex flex-wrap items-end justify-between gap-3">
+            <div>
+                <h1 className="text-[26px] font-semibold tracking-tight">欢迎回来</h1>
+                <p className="mt-1 text-sm text-muted-foreground">
+                    内容、媒体与 AI Agent 的运行概览。
+                    <span className="ml-2 inline-flex items-center gap-1.5">
+                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />系统运行正常</span>
+                </p>
+            </div>
+            {(schema?.postTypes || []).filter((pt: Json) => pt.kind === 'collection').slice(0, 1)
+                .map((pt: Json) => <Btn key={pt.slug} variant="primary"
+                    onClick={() => go(`edit:${pt.slug}:new`)}>+ 新建{pt.singularName}</Btn>)}
         </div>
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-            {stats.map((st) => (
-                <div key={st.label} className={card}>
+        <div className="grid overflow-hidden rounded-xl border bg-card shadow-sm md:grid-cols-2 xl:grid-cols-4">
+            {stats.map((st, i) => (
+                <div key={st.label} className={`p-5 ${i > 0 ? 'border-t md:border-l md:border-t-0' : ''}`}>
                     <div className="flex items-center justify-between">
-                        <span className="text-sm font-medium text-muted-foreground">{st.label}</span>
-                        <span className="flex size-8 items-center justify-center rounded-lg bg-primary/10 text-primary">
-                            <st.icon className="size-4" />
-                        </span>
+                        <span className="text-sm text-muted-foreground">{st.label}</span>
+                        <st.icon className="size-4 text-muted-foreground" />
                     </div>
                     <div className="mt-2 text-3xl font-semibold tracking-tight tabular-nums">{st.value}</div>
                     <div className="mt-1 truncate text-xs text-muted-foreground">{st.hint}</div>
@@ -595,17 +618,32 @@ function Dashboard({ schema, composition, role, go, notify }: Json) {
                 ))}
             </div>
         )}
-        <div className={card}>
-            <h2 className="mb-1 text-base font-semibold tracking-tight">内容模型</h2><p className="mb-4 text-sm text-muted-foreground">Schema 驱动的集合与单例，点击打开列表或新建条目。</p>
-            <div className="grid gap-2 md:grid-cols-2">
+        <div>
+            <div className="mb-3 flex items-end justify-between">
+                <div>
+                    <h2 className="text-base font-semibold tracking-tight">你的内容</h2>
+                    <p className="mt-0.5 text-sm text-muted-foreground">进入集合浏览条目，或编辑单例页面。</p>
+                </div>
+                <button type="button" className="text-sm text-muted-foreground hover:text-foreground"
+                    onClick={() => go('schema')}>管理模型 →</button>
+            </div>
+            <div className="divide-y overflow-hidden rounded-xl border bg-card shadow-sm">
                 {(schema?.postTypes || []).map((pt: Json) => (
-                    <div key={pt.slug} className="flex items-center justify-between rounded-lg border p-3.5 transition-colors hover:bg-muted/40">
-                        <div><div className="font-medium">{pt.pluralName} <span className={badge}>{pt.kind}</span></div>
-                            <div className="text-xs text-muted-foreground">{pt.slug} · {pt.fields?.length} 字段 · {pt.instruction}</div></div>
-                        <div className="flex gap-2">
-                            <Btn onClick={() => go(pt.kind === 'singleton' ? `singleton:${pt.slug}` : `content:${pt.slug}`)}>打开</Btn>
-                            {pt.kind === 'collection' && <Btn variant="primary" onClick={() => go(`edit:${pt.slug}:new`)}>新建</Btn>}
+                    <div key={pt.slug} className="flex items-center gap-3 px-4 py-3.5 transition-colors hover:bg-muted/40">
+                        <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border bg-muted/40">
+                            <Layers className="size-4 text-muted-foreground" /></span>
+                        <div className="min-w-0 flex-1">
+                            <div className="font-medium">{pt.pluralName}
+                                <Badge variant="secondary" className="ml-2">
+                                    {pt.kind === 'singleton' ? '单例' : '集合'}</Badge></div>
+                            <div className="truncate text-xs text-muted-foreground">
+                                {pt.instruction || `${pt.slug} · ${pt.fields?.length} 个字段`}</div>
                         </div>
+                        {pt.kind === 'collection' &&
+                            <Btn onClick={() => go(`edit:${pt.slug}:new`)}>新建</Btn>}
+                        <button type="button" aria-label={`打开${pt.pluralName}`}
+                            className="text-muted-foreground hover:text-foreground"
+                            onClick={() => go(pt.kind === 'singleton' ? `singleton:${pt.slug}` : `content:${pt.slug}`)}>→</button>
                     </div>))}
             </div>
         </div>
@@ -621,13 +659,16 @@ function Dashboard({ schema, composition, role, go, notify }: Json) {
             </div>
         </div>
         <div className={card}>
-            <h2 className="mb-4 text-base font-semibold tracking-tight">最近活动</h2>
-            <ul className="space-y-1 text-sm">
+            <h2 className="mb-1 text-base font-semibold tracking-tight">最近活动</h2>
+            <p className="mb-3 text-sm text-muted-foreground">团队与 AI Agent 的最新操作。</p>
+            <ul className="text-sm">
                 {audit.slice(0, 8).map((a: Json) => <li key={a.id} className="flex items-center justify-between gap-4 border-b py-2.5 last:border-0">
                     <span className="flex min-w-0 items-center gap-2.5">
-                        <span className="size-1.5 shrink-0 rounded-full bg-primary/60" />
-                        <span className="truncate">{a.actor} · {a.action} · {a.resource}</span></span>
-                    <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{fmtTime(a.at)}</span></li>)}
+                        <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-muted text-[11px] font-semibold uppercase">
+                            {String(a.actor || '?').slice(0, 2)}</span>
+                        <span className="truncate"><span className="font-medium">{a.actor}</span>
+                            <span className="text-muted-foreground"> · {a.action} · {a.resource}</span></span></span>
+                    <span className="shrink-0 text-xs text-muted-foreground" title={fmtTime(a.at)}>{relTime(a.at)}</span></li>)}
                 {!audit.length && <li className="text-muted-foreground">暂无记录</li>}
             </ul>
         </div>
@@ -695,6 +736,55 @@ function LocaleSwitcher({ pt, entry, go, notify }: Json) {
             })}
         </div>
         <p className="mt-2 text-xs text-muted-foreground">绿点已发布 · 黄点草稿 · 灰点未翻译</p>
+    </div>;
+}
+
+/// 编辑器顶栏语言分段切换：已有译文直接跳，缺失的 AI 翻译后跳；新建时选创建语言
+function LocaleSegmented({ pt, entry, go, notify, newLocale, setNewLocale }: Json) {
+    const [site, setSite] = useState<Json>(null);
+    const [siblings, setSiblings] = useState<Json[]>([]);
+    const [busy, setBusy] = useState('');
+    useEffect(() => { api(apiBase).then(setSite).catch(() => {}); }, []);
+    useEffect(() => {
+        if (!entry?.slug) return;
+        api(`${apiBase}/collections/${pt.slug}/entries?status=all&q=`)
+            .then((d) => setSiblings((d.items || []).filter((e: Json) => e.slug === entry.slug)))
+            .catch(() => {});
+    }, [pt.slug, entry?.slug, entry?.id]);
+    const locales: string[] = site?.locales?.length ? site.locales : [];
+    if (locales.length < 2) return null;
+    const current = entry?.locale || newLocale || site.defaultLocale;
+    const pick = async (loc: string) => {
+        if (loc === current) return;
+        if (!entry) { setNewLocale(loc); return; }
+        const sib = siblings.find((e) => e.locale === loc);
+        if (sib) { go(`edit:${pt.slug}:${sib.id}`); return; }
+        setBusy(loc);
+        try {
+            const r = await api('/admin-api/v1/i18n/translate', {
+                method: 'POST', body: { sourceId: entry.id, targetLocale: loc },
+            });
+            notify(r.note || '译稿已生成');
+            if (r.entry?.id) go(`edit:${pt.slug}:${r.entry.id}`);
+        } catch (e: Json) { notify(e.message); } finally { setBusy(''); }
+    };
+    return <div className="inline-flex items-center rounded-lg border bg-muted/50 p-0.5"
+        role="group" aria-label="语言版本">
+        {locales.map((loc) => {
+            const sib = entry ? siblings.find((e) => e.locale === loc) : null;
+            const active = loc === current;
+            return <button key={loc} type="button" disabled={busy === loc}
+                title={`${localeName(loc)}${entry && !sib && !active ? '（未翻译，点击 AI 翻译）' : ''}`}
+                onClick={() => pick(loc)}
+                className={`relative rounded-md px-2.5 py-1 text-[13px] font-medium uppercase transition-colors ${active
+                    ? 'bg-background text-foreground shadow-sm'
+                    : 'text-muted-foreground hover:text-foreground'}`}>
+                {busy === loc ? '…' : loc.split('-')[0]}
+                {entry && !active && <span className={`absolute right-1 top-1 h-1 w-1 rounded-full ${!sib
+                    ? 'bg-muted-foreground/40'
+                    : sib.status === 'published' ? 'bg-emerald-500' : 'bg-amber-500'}`} />}
+            </button>;
+        })}
     </div>;
 }
 
@@ -850,6 +940,7 @@ function EntryEditor({ pt, entryId, components, go, notify }: Json) {
     const [slug, setSlug] = useState('');
     const [message, setMessage] = useState('');
     const [versions, setVersions] = useState<Json[]>([]);
+    const [newLocale, setNewLocale] = useState('');
     const [showVersions, setShowVersions] = useState(false);
     const load = useCallback(async () => {
         if (isSingleton) {
@@ -867,7 +958,7 @@ function EntryEditor({ pt, entryId, components, go, notify }: Json) {
             if (isSingleton) {
                 e = await api(`${apiBase}/singletons/${pt.slug}`, { method: 'PATCH', body: { data, publish: then === 'publish' } });
             } else if (isNew) {
-                e = await api(`${apiBase}/collections/${pt.slug}/entries`, { method: 'POST', body: { data, slug: slug || undefined } });
+                e = await api(`${apiBase}/collections/${pt.slug}/entries`, { method: 'POST', body: { data, slug: slug || undefined, locale: newLocale || undefined } });
                 if (then) e = await api(`${apiBase}/collections/${pt.slug}/entries/${e.id}/${then}`, { method: 'POST', body: {} });
                 go(`edit:${pt.slug}:${e.id}`);
             } else {
@@ -916,7 +1007,8 @@ function EntryEditor({ pt, entryId, components, go, notify }: Json) {
             {dirty && <span className="inline-flex items-center gap-1 text-xs text-amber-600">
                 <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />未保存</span>}
             <div className="ml-auto flex items-center gap-2">
-                {!isSingleton && <Btn onClick={() => go(`content:${pt.slug}`)}>← 返回列表</Btn>}
+                {!isSingleton && <LocaleSegmented pt={pt} entry={isNew ? null : entry}
+                    go={go} notify={notify} newLocale={newLocale} setNewLocale={setNewLocale} />}
                 <Btn onClick={() => save()}>保存草稿</Btn>
                 <Btn variant="primary" onClick={() => save('publish')}>
                     {entry?.status === 'published' ? '重新发布' : '发布'}</Btn>
@@ -1018,15 +1110,23 @@ function MediaLibrary({ notify }: Json) {
         }
         load();
     };
+    const srcOf = (m: Json) => m.url || m.dataUrl || '';
     return <div className="space-y-4">
         <div className="flex items-center justify-between">
-            <h1 className="text-[26px] font-semibold tracking-tight">媒体库</h1>
+            <h1 className="flex items-center gap-2 text-[26px] font-semibold tracking-tight">
+                媒体库 <Badge variant="secondary">{items.length}</Badge>
+            </h1>
             <label className={`${primary} cursor-pointer`}>上传文件
                 <input type="file" multiple className="hidden" onChange={(e) => e.target.files && upload(e.target.files)} /></label>
         </div>
-        <div className="flex gap-2">
-            {[['', '全部'], ['image', '图片'], ['audio', '音频'], ['video', '视频'], ['file', '文件']]
-                .map(([v, t]) => <Btn variant="ghost" key={v} className={kind === v ? primary : btn} onClick={() => setKind(v)}>{t}</Btn>)}
+        <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center rounded-lg border bg-muted/50 p-0.5" role="group" aria-label="媒体类型">
+                {[['', '全部'], ['image', '图片'], ['audio', '音频'], ['video', '视频'], ['file', '文件']]
+                    .map(([v, t]) => <button key={v} type="button" onClick={() => setKind(v)}
+                        className={`rounded-md px-3 py-1 text-[13px] font-medium transition-colors ${kind === v
+                            ? 'bg-background text-foreground shadow-sm'
+                            : 'text-muted-foreground hover:text-foreground'}`}>{t}</button>)}
+            </div>
             <TextInput className="max-w-56" placeholder="搜索文件名/alt" value={q} onChange={(e) => setQ(e.target.value)} />
             <Btn onClick={async () => {
                 const url = prompt('远程媒体 URL（登记元数据）');
@@ -1037,22 +1137,41 @@ function MediaLibrary({ notify }: Json) {
             }}>URL 导入</Btn>
         </div>
         <div className="grid gap-4 lg:grid-cols-[1fr_320px]">
-            <div className="grid grid-cols-2 gap-3 md:grid-cols-3">
-                {items.map((m) => <Btn variant="ghost" key={m.id} onClick={() => setSelected(m)}
-                    className={`${card} text-left ${selected?.id === m.id ? 'ring-2 ring-indigo-500' : ''}`}>
-                    {m.dataUrl && m.kind === 'image'
-                        ? <img src={m.dataUrl} alt={m.alt} className="mb-2 h-28 w-full rounded object-cover" />
-                        : <div className="mb-2 flex h-28 items-center justify-center rounded bg-muted text-3xl ">
-                            {m.kind === 'image' ? '🖼' : m.kind === 'video' ? '🎬' : m.kind === 'audio' ? '🎵' : '📄'}</div>}
-                    <div className="truncate text-sm font-medium">{m.filename}</div>
-                    <div className="text-xs text-muted-foreground">{m.kind} · {(m.byteSize / 1024).toFixed(1)} KB</div>
-                </Btn>)}
-                {!items.length && <div className="text-muted-foreground">暂无媒体</div>}
+            <div>
+                <label className="mb-3 flex cursor-pointer items-center justify-center rounded-xl border border-dashed px-4 py-5 text-sm text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground"
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={(e) => { e.preventDefault(); if (e.dataTransfer.files.length) upload(e.dataTransfer.files); }}>
+                    拖拽文件到这里上传，或点击选择
+                    <input type="file" multiple className="hidden" onChange={(e) => e.target.files && upload(e.target.files)} />
+                </label>
+                {items.length ? <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-4">
+                    {items.map((m) => <button type="button" key={m.id} onClick={() => setSelected(m)}
+                        className={`group overflow-hidden rounded-xl border bg-card text-left shadow-sm transition-all hover:shadow-md ${selected?.id === m.id ? 'ring-2 ring-primary' : ''}`}>
+                        <div className="relative aspect-[4/3] overflow-hidden bg-muted">
+                            {srcOf(m) && m.kind === 'image'
+                                ? <img src={srcOf(m)} alt={m.alt || m.filename} loading="lazy"
+                                    className="h-full w-full object-cover transition-transform group-hover:scale-[1.03]" />
+                                : <div className="flex h-full items-center justify-center text-4xl">
+                                    {m.kind === 'video' ? '🎬' : m.kind === 'audio' ? '🎵' : m.kind === 'image' ? '🖼' : '📄'}</div>}
+                            {!m.alt && m.kind === 'image' &&
+                                <span className="absolute left-2 top-2 rounded-full bg-amber-500/90 px-2 py-0.5 text-[11px] font-medium text-white">缺 Alt</span>}
+                        </div>
+                        <div className="space-y-0.5 px-3 py-2.5">
+                            <div className="truncate text-sm font-medium" title={m.filename}>{m.filename}</div>
+                            <div className="flex items-center justify-between text-xs text-muted-foreground">
+                                <span>{m.kind}{m.width ? ` · ${m.width}×${m.height}` : ''}</span>
+                                <span>{(m.byteSize / 1024).toFixed(1)} KB</span>
+                            </div>
+                        </div>
+                    </button>)}
+                </div> : <div className="rounded-xl border bg-card px-4 py-16 text-center text-muted-foreground">
+                    {q ? `没有匹配「${q}」的媒体` : '暂无媒体，拖拽文件到上方上传'}
+                </div>}
             </div>
             {selected && <div className={`${card} h-fit space-y-3`}>
                 <h3 className="font-semibold">{selected.filename}</h3>
-                {selected.dataUrl && selected.kind === 'image' &&
-                    <img src={selected.dataUrl} alt={selected.alt} className="w-full cursor-crosshair rounded"
+                {(selected.url || selected.dataUrl) && selected.kind === 'image' &&
+                    <img src={selected.url || selected.dataUrl} alt={selected.alt} className="w-full cursor-crosshair rounded"
                         title="点击设置焦点"
                         onClick={async (e) => {
                             const rect = (e.target as HTMLImageElement).getBoundingClientRect();
@@ -1595,6 +1714,7 @@ function SeoFields({ data, setData, entryId, notify, reload }: Json) {
 function SeoGeo({ notify, go }: Json) {
     const [data, setData] = useState<Json>(null);
     const [busy, setBusy] = useState(0);
+    const [links, setLinks] = useState<Json>({});
     const load = () => api('/admin-api/v1/seo/audit').then(setData).catch((e) => notify(e.message));
     useEffect(() => { load(); }, []);
     if (!data) return <div className="text-muted-foreground">加载中…</div>;
@@ -1606,7 +1726,6 @@ function SeoGeo({ notify, go }: Json) {
         } catch (e: Json) { notify(e.message); } finally { setBusy(0); }
     };
     const scoreColor = (n: number) => n >= 80 ? 'text-emerald-600' : n >= 50 ? 'text-amber-600' : 'text-red-600';
-    const [links, setLinks] = useState<Json>({});
     const suggestLinks = async (id: number, apply: boolean) => {
         try {
             const r = await api('/admin-api/v1/seo/internal-links', {
@@ -2233,6 +2352,188 @@ function Account({ user, notify }: Json) {
         </div>
         <MfaSection user={user} notify={notify} />
         <PasskeySection notify={notify} />
+    </div>;
+}
+
+
+function Forms({ notify }: Json) {
+    const [forms, setForms] = useState<Json[]>([]);
+    const [editing, setEditing] = useState<Json>(null);
+    const [subs, setSubs] = useState<Json[]>([]);
+    const [tab, setTab] = useState('build');
+    const load = useCallback(async () => {
+        const d = await api('/admin-api/v1/forms');
+        setForms(d.items || []);
+    }, []);
+    useEffect(() => { load().catch((e) => notify(e.message)); }, [load]);
+    const openSubs = async (form: Json) => {
+        setEditing(form); setTab('subs');
+        const d = await api(`/admin-api/v1/forms/${form.slug}/submissions`);
+        setSubs(d.items || []);
+    };
+    const save = async () => {
+        try {
+            const isNew = !forms.some((f) => f.slug === editing.slug);
+            const r = isNew
+                ? await api('/admin-api/v1/forms', { method: 'POST', body: editing })
+                : await api(`/admin-api/v1/forms/${editing.slug}`, { method: 'PATCH', body: editing });
+            setEditing(r); notify('表单已保存'); load();
+        } catch (e: Json) { notify(e.message); }
+    };
+    const exportCsv = () => {
+        const keys = (editing.fields || []).map((f: Json) => f.key);
+        const rows = [['id', 'status', 'createdAt', ...keys],
+            ...subs.map((x) => [x.id, x.status, fmtTime(x.createdAt),
+                ...keys.map((k: string) => `"${String(x.data?.[k] ?? '').replace(/"/g, '""')}"`)])];
+        const blob = new Blob(['\ufeff' + rows.map((r) => r.join(',')).join('\n')],
+            { type: 'text/csv' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `${editing.slug}-submissions.csv`; a.click();
+    };
+    const fieldTypes = [['text', '单行文本'], ['email', '邮箱'], ['tel', '电话'],
+        ['number', '数字'], ['textarea', '多行文本'], ['select', '下拉选择'],
+        ['checkbox', '勾选框'], ['date', '日期'], ['url', 'URL']];
+    return <div className="space-y-4">
+        <div className="flex items-center justify-between">
+            <div>
+                <h1 className="text-[26px] font-semibold tracking-tight">表单</h1>
+                <p className="mt-1 text-sm text-muted-foreground">
+                    构建表单 → 公开链接 /forms/{'{slug}'} 收集提交（蜜罐防垃圾）→ 收件箱处理与导出</p>
+            </div>
+            <Btn variant="primary" onClick={() => {
+                setEditing({ slug: '', name: '新表单', description: '', successMessage: '提交成功，我们会尽快联系你。',
+                    fields: [{ key: 'name', label: '姓名', type: 'text', required: true },
+                        { key: 'email', label: '邮箱', type: 'email', required: true },
+                        { key: 'message', label: '留言', type: 'textarea', required: true }] });
+                setTab('build');
+            }}>+ 新建表单</Btn>
+        </div>
+        <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+            {forms.map((f) => <div key={f.slug} className={`${card} space-y-2`}>
+                <div className="flex items-center justify-between">
+                    <h3 className="font-semibold">{f.name}</h3>
+                    {f.newCount > 0 && <Badge>{f.newCount} 条新提交</Badge>}
+                </div>
+                <div className="text-xs text-muted-foreground">
+                    /forms/{f.slug} · {(f.fields || []).length} 个字段 · 共 {f.submissionCount} 条提交</div>
+                <div className="flex flex-wrap gap-1.5">
+                    <Btn onClick={() => { setEditing(f); setTab('build'); }}>编辑</Btn>
+                    <Btn onClick={() => openSubs(f)}>收件箱</Btn>
+                    <Btn onClick={() => {
+                        navigator.clipboard?.writeText(`${location.origin}/forms/${f.slug}`);
+                        notify('公开链接已复制');
+                    }}>复制链接</Btn>
+                    <Btn variant="danger" onClick={async () => {
+                        if (!confirm(`删除表单「${f.name}」？提交记录保留`)) return;
+                        await api(`/admin-api/v1/forms/${f.slug}`, { method: 'DELETE' });
+                        setEditing(null); load(); notify('已删除');
+                    }}>删除</Btn>
+                </div>
+            </div>)}
+            {!forms.length && <div className="text-muted-foreground">暂无表单，点右上角新建（询盘、报价、订阅都可以用它）。</div>}
+        </div>
+        {editing && <div className={`${card} space-y-4`}>
+            <TabsBar ariaLabel="表单页签" value={tab} onChange={(v: string) => {
+                setTab(v); if (v === 'subs') openSubs(editing);
+            }} items={[{ value: 'build', label: '构建' }, { value: 'subs', label: `收件箱（${subs.length}）` }]} />
+            {tab === 'build' ? <>
+                <div className="grid gap-4 md:grid-cols-2">
+                    <div><label className={label}>表单名</label>
+                        <TextInput value={editing.name} onChange={(e) => setEditing({ ...editing, name: e.target.value })} /></div>
+                    <div><label className={label}>Slug（公开链接 /forms/…）</label>
+                        <TextInput value={editing.slug} disabled={forms.some((f) => f.slug === editing.slug)}
+                            onChange={(e) => setEditing({ ...editing, slug: e.target.value })} placeholder="quote-request" /></div>
+                    <div><label className={label}>说明</label>
+                        <TextInput value={editing.description || ''} onChange={(e) => setEditing({ ...editing, description: e.target.value })} /></div>
+                    <div><label className={label}>提交成功提示</label>
+                        <TextInput value={editing.successMessage || ''} onChange={(e) => setEditing({ ...editing, successMessage: e.target.value })} /></div>
+                </div>
+                <div className="space-y-2">
+                    <h3 className="font-semibold">字段</h3>
+                    {(editing.fields || []).map((f: Json, i: number) => (
+                        <div key={i} className="flex flex-wrap items-center gap-2">
+                            <div className="w-36"><TextInput value={f.key} placeholder="key"
+                                onChange={(e) => {
+                                    const fields = [...editing.fields];
+                                    fields[i] = { ...f, key: e.target.value };
+                                    setEditing({ ...editing, fields });
+                                }} /></div>
+                            <div className="w-40"><TextInput value={f.label} placeholder="标签"
+                                onChange={(e) => {
+                                    const fields = [...editing.fields];
+                                    fields[i] = { ...f, label: e.target.value };
+                                    setEditing({ ...editing, fields });
+                                }} /></div>
+                            <div className="w-36"><SelectBox ariaLabel="字段类型" value={f.type}
+                                onChange={(v: string) => {
+                                    const fields = [...editing.fields];
+                                    fields[i] = { ...f, type: v };
+                                    setEditing({ ...editing, fields });
+                                }}
+                                options={fieldTypes.map(([v, t]) => ({ value: v, label: t }))} /></div>
+                            {f.type === 'select' && <div className="w-52"><TextInput
+                                value={(f.options || []).join(',')} placeholder="选项，逗号分隔"
+                                onChange={(e) => {
+                                    const fields = [...editing.fields];
+                                    fields[i] = { ...f, options: e.target.value.split(',').map((x) => x.trim()).filter(Boolean) };
+                                    setEditing({ ...editing, fields });
+                                }} /></div>}
+                            <label className="flex items-center gap-1.5 text-sm">
+                                <Check ariaLabel="必填" checked={!!f.required} onChange={(checked: boolean) => {
+                                    const fields = [...editing.fields];
+                                    fields[i] = { ...f, required: checked };
+                                    setEditing({ ...editing, fields });
+                                }} />必填</label>
+                            <Btn variant="ghost" onClick={() => setEditing({
+                                ...editing, fields: editing.fields.filter((_: Json, j: number) => j !== i),
+                            })}>移除</Btn>
+                        </div>
+                    ))}
+                    <Btn onClick={() => setEditing({ ...editing,
+                        fields: [...(editing.fields || []),
+                            { key: `field${(editing.fields || []).length + 1}`, label: '新字段', type: 'text', required: false }] })}>
+                        + 添加字段</Btn>
+                </div>
+                <Btn variant="primary" onClick={save}>保存表单</Btn>
+            </> : <>
+                <div className="flex justify-end">
+                    <Btn onClick={exportCsv} disabled={!subs.length}>导出 CSV</Btn>
+                </div>
+                {subs.length ? <div className="overflow-auto rounded-xl border">
+                    <table className="w-full text-sm">
+                        <thead><tr className="border-b text-left">
+                            <th className="p-3">时间</th><th className="p-3">状态</th>
+                            {(editing.fields || []).map((f: Json) =>
+                                <th key={f.key} className="p-3">{f.label}</th>)}
+                            <th className="p-3">操作</th></tr></thead>
+                        <tbody>
+                            {subs.map((x) => <tr key={x.id} className="border-b last:border-0">
+                                <td className="whitespace-nowrap p-3 text-muted-foreground">{relTime(x.createdAt)}</td>
+                                <td className="p-3">{x.status === 'new'
+                                    ? <Badge>新</Badge> : <Badge variant="secondary">{x.status}</Badge>}</td>
+                                {(editing.fields || []).map((f: Json) =>
+                                    <td key={f.key} className="max-w-56 truncate p-3" title={x.data?.[f.key]}>
+                                        {x.data?.[f.key] || '—'}</td>)}
+                                <td className="p-3"><div className="flex gap-1">
+                                    {x.status === 'new' && <Btn onClick={async () => {
+                                        await api(`/admin-api/v1/forms/${editing.slug}/submissions/${x.id}`,
+                                            { method: 'PATCH', body: { status: 'read' } });
+                                        openSubs(editing); load();
+                                    }}>标记已读</Btn>}
+                                    {x.status !== 'archived' && <Btn onClick={async () => {
+                                        await api(`/admin-api/v1/forms/${editing.slug}/submissions/${x.id}`,
+                                            { method: 'PATCH', body: { status: 'archived' } });
+                                        openSubs(editing); load();
+                                    }}>归档</Btn>}
+                                </div></td>
+                            </tr>)}
+                        </tbody>
+                    </table>
+                </div> : <div className="py-10 text-center text-muted-foreground">
+                    还没有提交，把公开链接发给客户或嵌入网站即可开始收集。</div>}
+            </>}
+        </div>}
     </div>;
 }
 
@@ -3067,7 +3368,8 @@ export default function Admin(props: Json) {
                 { view: 'marketplace', label: '插件市场', icon: Store },
                 { view: 'changesets', label: '变更审核', icon: ClipboardCheck },
                 { view: 'rag', label: '知识检索', icon: BookOpen },
-                { view: 'mcp-servers', label: '外部 MCP', icon: Plug }] },
+                { view: 'mcp-servers', label: '外部 MCP', icon: Plug },
+                { view: 'forms', label: '表单', icon: ClipboardCheck }] },
             { label: '站点', items: [
                 { view: 'appearance', label: '外观', icon: Palette },
                 { view: 'visibility', label: 'Visibility', icon: Globe },
@@ -3155,6 +3457,7 @@ export default function Admin(props: Json) {
             case 'changesets': return <ChangeSets notify={notify} />;
             case 'rag': return <Rag notify={notify} />;
             case 'mcp-servers': return <McpServers notify={notify} />;
+            case 'forms': return <Forms notify={notify} />;
             case 'plugins': return <Plugins composition={composition} role={role} notify={notify}
                 refreshComposition={refreshComposition} />;
             case 'ai': return <AiGenerate role={role} notify={notify} />;
@@ -3226,7 +3529,9 @@ export default function Admin(props: Json) {
                 </div>
             </aside>
             <main className="min-w-0 flex-1">
-                <div className="mx-auto w-full max-w-[1180px] px-8 py-8">{renderView()}</div>
+                <div className="mx-auto w-full max-w-[1180px] px-8 py-8">
+                    <PageErrorBoundary key={view}>{renderView()}</PageErrorBoundary>
+                </div>
             </main>
         </div>
         <CommandPalette open={palette} onOpenChange={setPalette}

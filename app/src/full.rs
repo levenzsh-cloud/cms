@@ -2980,6 +2980,88 @@ async fn admin(
             audit(&mut db, &auth.actor, "plugin.settings", id, "");
             return ok(json!({"plugin": id, "values": db["kv"][id]["settings"]}));
         }
+        ("GET", [p]) if p == "forms" => {
+            let db = cms.db.lock().unwrap();
+            let forms = db["forms"].as_array().cloned().unwrap_or_default();
+            let subs = db["formSubmissions"].as_array().cloned().unwrap_or_default();
+            let items: Vec<Json> = forms.iter().map(|f| {
+                let mut f = f.clone();
+                f["submissionCount"] = json!(subs.iter()
+                    .filter(|x| x["formSlug"] == f["slug"]).count());
+                f["newCount"] = json!(subs.iter()
+                    .filter(|x| x["formSlug"] == f["slug"] && x["status"] == "new").count());
+                f
+            }).collect();
+            return ok(json!({"items": items}));
+        }
+        ("POST", [p]) if p == "forms" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let slug = body["slug"].as_str().unwrap_or("").trim().to_string();
+            if slug.is_empty() || !slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                return fail(422, "validation_failed", "slug 只能含字母数字 - _");
+            }
+            let mut db = cms.db.lock().unwrap();
+            if db["forms"].is_null() { db["forms"] = json!([]); }
+            if db["forms"].as_array().unwrap().iter().any(|f| f["slug"] == slug) {
+                return fail(409, "slug_taken", "表单 slug 已存在");
+            }
+            let form = json!({
+                "slug": slug,
+                "name": body["name"].as_str().unwrap_or("未命名表单"),
+                "description": body["description"].as_str().unwrap_or(""),
+                "fields": body["fields"].clone(),
+                "successMessage": body["successMessage"].as_str().unwrap_or("提交成功，我们会尽快联系你。"),
+                "notifyEmail": body["notifyEmail"].as_str().unwrap_or(""),
+                "enabled": true, "createdAt": now(),
+            });
+            db["forms"].as_array_mut().unwrap().push(form.clone());
+            audit(&mut db, &auth.actor, "forms.create", &slug, "");
+            drop(db); cms.save();
+            return ok(form);
+        }
+        ("PATCH", [p, slug]) if p == "forms" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            let Some(form) = db["forms"].as_array_mut()
+                .and_then(|a| a.iter_mut().find(|f| f["slug"] == *slug)) else {
+                return fail(404, "not_found", "表单不存在");
+            };
+            for k in ["name", "description", "fields", "successMessage", "notifyEmail", "enabled"] {
+                if !body[k].is_null() { form[k] = body[k].clone(); }
+            }
+            let out = form.clone();
+            drop(db); cms.save();
+            return ok(out);
+        }
+        ("DELETE", [p, slug]) if p == "forms" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let mut db = cms.db.lock().unwrap();
+            if let Some(a) = db["forms"].as_array_mut() {
+                a.retain(|f| f["slug"] != *slug);
+            }
+            audit(&mut db, &auth.actor, "forms.delete", slug, "");
+            drop(db); cms.save();
+            return ok(json!({"ok": true}));
+        }
+        ("GET", [p, slug, s2]) if p == "forms" && s2 == "submissions" => {
+            let db = cms.db.lock().unwrap();
+            let items: Vec<Json> = db["formSubmissions"].as_array().cloned().unwrap_or_default()
+                .into_iter().filter(|x| x["formSlug"] == *slug).rev().collect();
+            return ok(json!({"items": items}));
+        }
+        ("PATCH", [p, slug, s2, id]) if p == "forms" && s2 == "submissions" => {
+            if let Err(r) = auth.require("content:write") { return r; }
+            let id: i64 = id.parse().unwrap_or(0);
+            let mut db = cms.db.lock().unwrap();
+            let Some(sub) = db["formSubmissions"].as_array_mut()
+                .and_then(|a| a.iter_mut().find(|x| x["id"] == id && x["formSlug"] == *slug)) else {
+                return fail(404, "not_found", "提交不存在");
+            };
+            if let Some(st) = body["status"].as_str() { sub["status"] = json!(st); }
+            let out = sub.clone();
+            drop(db); cms.save();
+            return ok(out);
+        }
         ("GET", [p]) if p == "mcp-servers" => {
             if let Err(r) = auth.require("site:manage") { return r; }
             let db = cms.db.lock().unwrap();
