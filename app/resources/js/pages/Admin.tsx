@@ -707,13 +707,16 @@ function ContentList({ pt, go, notify }: Json) {
         api(apiBase).then((d) => setSiteLocales(d.locales || [])).catch(() => {});
     }, []);
     const [items, setItems] = useState<Json[]>([]);
+    const [counts, setCounts] = useState<Json>({});
+    const [sort, setSort] = useState('-updatedAt');
     const [selected, setSelected] = useState<Set<number>>(new Set());
     const [menuId, setMenuId] = useState<number | null>(null);
     const load = useCallback(async () => {
-        const params = new URLSearchParams({ status, q });
+        const params = new URLSearchParams({ status, q, sort });
         const d = await api(`${apiBase}/collections/${pt.slug}/entries?${params}`);
         setItems(d.items || []);
-    }, [pt.slug, status, q]);
+        if (d.counts) setCounts(d.counts);
+    }, [pt.slug, status, q, sort]);
     useEffect(() => { load().catch((e) => notify(e.message)); }, [load]);
     const act = async (id: number, action: string) => {
         try {
@@ -732,6 +735,7 @@ function ContentList({ pt, go, notify }: Json) {
             setSelected(new Set()); load();
         } catch (e: Json) { notify(e.message); }
     };
+    const visible = items.filter((e) => localeFilter === 'all' || e.locale === localeFilter);
     return <div className="space-y-4">
         <div className="flex items-center justify-between">
             <div>
@@ -746,8 +750,16 @@ function ContentList({ pt, go, notify }: Json) {
         <div className="flex flex-wrap items-center gap-2">
             <TabsBar ariaLabel="条目状态" value={status} onChange={setStatus}
                 items={[['all', '全部'], ['draft', '草稿'], ['scheduled', '定时'], ['published', '已发布'], ['archived', '已归档'], ['trashed', '回收站']]
-                    .map(([v, t]) => ({ value: v, label: t }))} />
+                    .map(([v, t]) => ({ value: v, label: counts[v] != null ? `${t} ${counts[v]}` : t }))} />
             <TextInput className="max-w-56" placeholder="搜索…" value={q} onChange={(e) => setQ(e.target.value)} />
+            <div className="w-40"><SelectBox ariaLabel="排序" value={sort} onChange={setSort}
+                options={[
+                    { value: '-updatedAt', label: '最近更新' },
+                    { value: 'updatedAt', label: '最早更新' },
+                    { value: '-createdAt', label: '最近创建' },
+                    { value: 'title', label: '标题 A–Z' },
+                    { value: '-title', label: '标题 Z–A' },
+                ]} /></div>
             {siteLocales.length > 1 && <div className="w-44"><SelectBox ariaLabel="语言筛选" value={localeFilter}
                 onChange={setLocaleFilter}
                 options={[{ value: 'all', label: '全部语言' },
@@ -765,7 +777,7 @@ function ContentList({ pt, go, notify }: Json) {
                     <th className="p-3">标题</th><th className="p-3">状态</th>
                     <th className="p-3">语言</th><th className="p-3">更新</th><th className="p-3 text-right">操作</th></tr></thead>
                 <tbody>
-                    {items.filter((e) => localeFilter === 'all' || e.locale === localeFilter).map((e) => <tr key={e.id} className="border-b last:border-0 ">
+                    {visible.map((e) => <tr key={e.id} className="border-b last:border-0 ">
                         <td className="p-3"><Check ariaLabel="选择条目" checked={selected.has(e.id)} onChange={(checked: boolean) => {
                             const next = new Set(selected);
                             checked ? next.add(e.id) : next.delete(e.id);
@@ -823,7 +835,7 @@ function ContentList({ pt, go, notify }: Json) {
                             </div>
                         </td>
                     </tr>)}
-                    {!items.length && <tr><td colSpan={8} className="p-6 text-center text-muted-foreground">暂无内容</td></tr>}
+                    {!visible.length && <tr><td colSpan={8} className="p-6 text-center text-muted-foreground">{q ? `没有匹配「${q}」的内容` : status === 'trashed' ? '回收站是空的' : '暂无内容'}</td></tr>}
                 </tbody>
             </table>
         </div>

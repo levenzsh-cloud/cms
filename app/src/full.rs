@@ -4519,13 +4519,26 @@ async fn entries_api(
             let status = query.get("status").cloned();
             let q = query.get("q").cloned().unwrap_or_default().to_lowercase();
             let locale = query.get("locale").cloned();
-            let mut items: Vec<Json> = arr(&db, "entries").into_iter()
+            let base: Vec<Json> = arr(&db, "entries").into_iter()
                 .filter(|e| e["siteSlug"] == site && e["postType"] == pt_slug)
+                .filter(|e| locale.is_none() || e["locale"].as_str() == locale.as_deref())
+                .filter(|e| q.is_empty() || e["draftData"].to_string().to_lowercase().contains(&q))
+                .collect();
+            // 状态 Tab 计数（随搜索词变化，不随当前 Tab 变化）
+            let mut counts = json!({"all": 0, "draft": 0, "scheduled": 0,
+                "published": 0, "archived": 0, "trashed": 0});
+            for e in &base {
+                if let Some(s) = e["status"].as_str() {
+                    if s != "trashed" { counts["all"] = json!(counts["all"].as_i64().unwrap_or(0) + 1); }
+                    if counts.get(s).is_some() {
+                        counts[s] = json!(counts[s].as_i64().unwrap_or(0) + 1);
+                    }
+                }
+            }
+            let mut items: Vec<Json> = base.into_iter()
                 .filter(|e| status.is_none()
                     || status.as_deref() == Some("all") && e["status"] != "trashed"
                     || e["status"].as_str() == status.as_deref())
-                .filter(|e| locale.is_none() || e["locale"].as_str() == locale.as_deref())
-                .filter(|e| q.is_empty() || e["draftData"].to_string().to_lowercase().contains(&q))
                 .collect();
             // filter[field]=value
             for (k, v) in query {
@@ -4535,21 +4548,30 @@ async fn entries_api(
                 }
             }
             let sort = query.get("sort").map(|s| s.as_str()).unwrap_or("-updatedAt");
-            if let Some(field) = sort.strip_prefix('-') {
-                items.sort_by(|a, b| {
-                    let (x, y) = if field == "updatedAt" || field == "createdAt" {
-                        (a[field].as_i64().unwrap_or(0), b[field].as_i64().unwrap_or(0))
-                    } else {
-                        (0, 0)
-                    };
-                    y.cmp(&x)
-                });
-            }
+            let (desc, field) = match sort.strip_prefix('-') {
+                Some(f) => (true, f),
+                None => (false, sort),
+            };
+            let title_of = |e: &Json| -> String {
+                e["draftData"]["title"].as_str()
+                    .or_else(|| e["draftData"]["name"].as_str())
+                    .unwrap_or("").to_lowercase()
+            };
+            items.sort_by(|a, b| {
+                let ord = if field == "title" {
+                    title_of(a).cmp(&title_of(b))
+                } else if field == "updatedAt" || field == "createdAt" {
+                    a[field].as_i64().unwrap_or(0).cmp(&b[field].as_i64().unwrap_or(0))
+                } else {
+                    std::cmp::Ordering::Equal
+                };
+                if desc { ord.reverse() } else { ord }
+            });
             let total = items.len();
             let limit: usize = query.get("limit").and_then(|s| s.parse().ok()).unwrap_or(50).min(200);
             ok(json!({"items": items.into_iter().take(limit)
                         .map(|e| entry_view(&e, Some(&pt))).collect::<Vec<_>>(),
-                      "total": total}))
+                      "total": total, "counts": counts}))
         }
         ("POST", [p]) if p == "entries" => {
             if let Err(r) = auth.require("entry:create") { return r; }
