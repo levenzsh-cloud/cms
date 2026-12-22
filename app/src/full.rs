@@ -3523,6 +3523,132 @@ async fn admin(
                     "未配置 AI 服务商，已生成基础版（标题/描述截取 + 占位 FAQ），配置后可一键重生成"
                 } else { "AI 已生成 SEO/FAQ，存入草稿，发布后生效" }}));
         }
+        ("POST", [p, s2]) if p == "seo" && s2 == "internal-links" => {
+            // 内链建议：同语言已发布内容中标题词与正文相关、且尚未链接的条目
+            let entry_id = body["entryId"].as_i64().unwrap_or(0);
+            let apply = body["apply"].as_bool() == Some(true);
+            if apply {
+                if let Err(r) = auth.require("content:write") { return r; }
+            }
+            let mut db = cms.db.lock().unwrap();
+            let entries = arr(&db, "entries");
+            let Some(entry) = entries.iter().find(|e| e["id"] == entry_id).cloned() else {
+                return fail(404, "not_found", "条目不存在");
+            };
+            let locale = entry["locale"].as_str().unwrap_or("zh-CN").to_string();
+            let draft_body = entry["draftData"]["body"].as_str().unwrap_or("").to_string();
+            let text = crate::theme::strip_tags(&draft_body);
+            let mut suggestions = Vec::new();
+            for other in &entries {
+                if other["id"] == entry_id || other["status"] != "published"
+                    || other["locale"].as_str().unwrap_or("zh-CN") != locale { continue; }
+                let d = &other["publishedData"];
+                let title = d["title"].as_str().or(d["name"].as_str()).unwrap_or("");
+                if title.chars().count() < 4 { continue; }
+                let url = format!("/{}/{}", other["postType"].as_str().unwrap_or(""),
+                    other["slug"].as_str().unwrap_or(""));
+                if draft_body.contains(&url) { continue; }
+                // 相关度：标题分词（英文词/中文双字）在正文中的命中数
+                let mut score = 0;
+                for word in title.split(|c: char| !c.is_alphanumeric()) {
+                    if word.chars().count() >= 3 && text.contains(word) { score += 1; }
+                }
+                let chars: Vec<char> = title.chars()
+                    .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c)).collect();
+                for pair in chars.windows(2) {
+                    let bigram: String = pair.iter().collect();
+                    if text.contains(&bigram) { score += 1; }
+                }
+                if score > 0 {
+                    suggestions.push(json!({
+                        "entryId": other["id"], "title": title, "url": url,
+                        "anchor": title, "score": score,
+                    }));
+                }
+            }
+            suggestions.sort_by(|a, b| b["score"].as_i64().cmp(&a["score"].as_i64()));
+            suggestions.truncate(5);
+            let mut applied = 0;
+            if apply && !suggestions.is_empty() {
+                if let Some(stored) = db["entries"].as_array_mut().unwrap()
+                    .iter_mut().find(|e| e["id"] == entry_id)
+                {
+                    let mut body_html = stored["draftData"]["body"]
+                        .as_str().unwrap_or("").to_string();
+                    body_html.push_str("<h2>相关内容</h2><ul>");
+                    for sug in &suggestions {
+                        body_html.push_str(&format!(
+                            "<li><a href=\"{}\">{}</a></li>",
+                            sug["url"].as_str().unwrap_or(""),
+                            sug["anchor"].as_str().unwrap_or("")
+                                .replace('<', "&lt;")));
+                        applied += 1;
+                    }
+                    body_html.push_str("</ul>");
+                    stored["draftData"]["body"] = json!(body_html);
+                    stored["updatedAt"] = json!(now());
+                }
+                audit(&mut db, &auth.actor, "seo.internal_links.apply",
+                    &entry_id.to_string(), &applied.to_string());
+                drop(db);
+                cms.save();
+            }
+            return ok(json!({"suggestions": suggestions, "applied": applied}));
+        }
+        ("POST", [p, s2]) if p == "media" && s2 == "alt-generate" => {
+            // 图片 Alt AI：为缺 alt 的图片生成（文件名+标题推断，AI 润色）
+            if let Err(r) = auth.require("content:write") { return r; }
+            let (missing, provider) = {
+                let db = cms.db.lock().unwrap();
+                (arr(&db, "media").into_iter()
+                    .filter(|m| m["kind"] == "image"
+                        && m["alt"].as_str().unwrap_or("").trim().is_empty())
+                    .collect::<Vec<_>>(),
+                 crate::ai::active_provider(&db, body["providerId"].as_str()))
+            };
+            let mut results = Vec::new();
+            for m in &missing {
+                let filename = m["filename"].as_str().unwrap_or("");
+                let stem = filename.rsplit('.').nth(1).unwrap_or(filename)
+                    .replace(['-', '_'], " ");
+                let title = m["title"].as_str().unwrap_or("");
+                let fallback = if title.is_empty() { stem.clone() }
+                    else { title.to_string() };
+                let alt = if let Some(provider) = &provider {
+                    let messages = json!([
+                        {"role": "system", "content":
+                            "为外贸站图片写一句简洁的 alt 文本（≤30字，含产品关键词，不堆砌）。只输出 alt 本身。"},
+                        {"role": "user", "content":
+                            format!("文件名：{filename} 标题：{title}")}]);
+                    match crate::ai::chat(provider, &messages).await {
+                        Ok(r) => {
+                            let mut db = cms.db.lock().unwrap();
+                            crate::ai::record_usage(&mut db, &r, "media.alt");
+                            drop(db);
+                            let t = r.text.trim().trim_matches('"').to_string();
+                            if t.is_empty() { fallback } else { t }
+                        }
+                        Err(_) => fallback,
+                    }
+                } else { fallback };
+                results.push(json!({"id": m["id"], "filename": filename, "alt": alt}));
+            }
+            {
+                let mut db = cms.db.lock().unwrap();
+                for r in &results {
+                    if let Some(stored) = db["media"].as_array_mut().unwrap()
+                        .iter_mut().find(|m| m["id"] == r["id"])
+                    {
+                        stored["alt"] = r["alt"].clone();
+                    }
+                }
+                audit(&mut db, &auth.actor, "media.alt_generate", "",
+                    &results.len().to_string());
+            }
+            cms.save();
+            return ok(json!({"updated": results.len(), "items": results,
+                "source": if provider.is_some() { "llm" } else { "filename" }}));
+        }
         ("GET", [p, s2]) if p == "i18n" && s2 == "coverage" => {
             let db = cms.db.lock().unwrap();
             return ok(i18n_coverage(&db));

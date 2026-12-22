@@ -22,6 +22,16 @@ module.exports = {
           {day: "周四", count: 24}, {day: "周五", count: 21}, {day: "周六", count: 8},
           {day: "周日", count: 6}]};
     },
+    "inquiry.digest": async (params, ctx) => {
+      const items = await load(ctx);
+      const digest = {
+        at: new Date().toISOString(),
+        total: items.length,
+        pending: items.filter(i => i.status === "待跟进").length,
+      };
+      await ctx.kv.set("lastDigest", digest);
+      return digest;
+    },
     "inquiry.assign": async (params, ctx) => {
       const items = await load(ctx);
       const it = items.find(i => i.id === params.id);

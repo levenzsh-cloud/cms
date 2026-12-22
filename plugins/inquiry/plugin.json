@@ -97,6 +97,12 @@
         "description": "分配询盘跟进人",
         "name": "inquiry.assign",
         "risk": "write"
+      },
+      {
+        "name": "inquiry.digest",
+        "risk": "write",
+        "cap": "inquiry:write",
+        "description": "生成询盘日报摘要（定时任务调用）"
       }
     ],
     "menus": [
@@ -156,6 +162,14 @@
         "title": "询盘概览",
         "page": "inquiry-board",
         "order": 10
+      }
+    ],
+    "cron": [
+      {
+        "id": "daily-digest",
+        "tool": "inquiry.digest",
+        "every_minutes": 1440,
+        "description": "每日生成询盘摘要"
       }
     ]
   },

@@ -123,7 +123,22 @@ pub struct Contributes {
     /// 自定义字段类型：基于内置 base 类型
     #[serde(default)]
     pub field_types: Vec<FieldTypeContrib>,
+    /// 定时任务：宿主按 every_minutes 调用插件工具（能力仍受插件权限约束）
+    #[serde(default)]
+    pub cron: Vec<CronContrib>,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CronContrib {
+    pub id: String,
+    /// 要调用的工具名（通常是本插件工具）
+    pub tool: String,
+    #[serde(default = "default_cron_minutes")]
+    pub every_minutes: u64,
+    #[serde(default)]
+    pub description: String,
+}
+fn default_cron_minutes() -> u64 { 60 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BlockContrib {
@@ -263,6 +278,7 @@ struct State {
     widgets: HashMap<String, (String, WidgetContrib)>, // "plugin/widget" -> (owner, widget)
     blocks: HashMap<String, (String, BlockContrib)>,
     field_types: HashMap<String, (String, FieldTypeContrib)>,
+    crons: HashMap<String, (String, CronContrib, Vec<String>)>,
     audit: Vec<Json>,
 }
 
@@ -283,6 +299,7 @@ pub struct PluginCtx {
     widgets: Vec<(String, WidgetContrib)>,
     blocks: Vec<(String, BlockContrib)>,
     field_types: Vec<(String, FieldTypeContrib)>,
+    crons: Vec<(String, CronContrib)>,
     listeners: Vec<(String, EventListener)>,
     event_defs: Vec<(String, String)>,
     kernel: Arc<Kernel>,
@@ -331,6 +348,9 @@ impl PluginCtx {
     }
     pub fn register_field_type(&mut self, ft: FieldTypeContrib) {
         self.field_types.push((format!("{}/{}", self.plugin_id, ft.id), ft));
+    }
+    pub fn register_cron(&mut self, cron: CronContrib) {
+        self.crons.push((format!("{}/{}", self.plugin_id, cron.id), cron));
     }
     pub fn register_route(&mut self, route: RouteContrib) {
         let path = route.path.trim_start_matches('/').to_string();
@@ -438,6 +458,7 @@ impl Kernel {
             widgets: Vec::new(),
             blocks: Vec::new(),
             field_types: Vec::new(),
+            crons: Vec::new(),
             listeners: Vec::new(),
             event_defs: Vec::new(),
             kernel: self.clone(),
@@ -515,6 +536,15 @@ impl Kernel {
                     });
                     st.field_types.insert(key, (id.to_string(), ft));
                 }
+                for (key, cron) in ctx.crons {
+                    effects.push(Effect {
+                        label: format!("cron:{key}"),
+                        dispose: Box::new(|| {}),
+                    });
+                    let perms = st.fibers.get(id)
+                        .map(|f| f.manifest.permissions.clone()).unwrap_or_default();
+                    st.crons.insert(key, (id.to_string(), cron, perms));
+                }
                 for (event, listener) in ctx.listeners {
                     effects.push(Effect {
                         label: format!("on:{event}"),
@@ -586,6 +616,7 @@ impl Kernel {
             st.widgets.retain(|_, (owner, _)| owner != id);
             st.blocks.retain(|_, (owner, _)| owner != id);
             st.field_types.retain(|_, (owner, _)| owner != id);
+            st.crons.retain(|_, (owner, _, _)| owner != id);
             for ev in st.events.values_mut() {
                 ev.listeners.retain(|(owner, _)| owner != id);
             }
@@ -840,6 +871,17 @@ impl Kernel {
         let st = self.state.lock().unwrap();
         self.field_types_locked(&st)
     }
+    fn crons_locked(&self, st: &State) -> Vec<Json> {
+        st.crons.iter().map(|(key, (owner, c, perms))| json!({
+            "key": key, "plugin": owner, "id": c.id, "tool": c.tool,
+            "everyMinutes": c.every_minutes, "description": c.description,
+            "permissions": perms,
+        })).collect()
+    }
+    pub fn crons(&self) -> Vec<Json> {
+        let st = self.state.lock().unwrap();
+        self.crons_locked(&st)
+    }
 
     /// 组装树导出（等价 dsh --dump-config）
     pub fn dump_composition(&self) -> Json {
@@ -862,6 +904,7 @@ impl Kernel {
             "widgets": self.widgets_locked(&st),
             "blocks": self.blocks_locked(&st),
             "fieldTypes": self.field_types_locked(&st),
+            "crons": self.crons_locked(&st),
             "routes": st.routes.iter().map(|(key, (owner, r))| json!({
                 "key": key, "plugin": owner, "path": format!("/p/{key}"),
                 "method": r.method, "tool": r.tool, "public": r.public,

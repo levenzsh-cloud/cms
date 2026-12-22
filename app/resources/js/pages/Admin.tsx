@@ -1441,12 +1441,41 @@ function SeoGeo({ notify, go }: Json) {
         } catch (e: Json) { notify(e.message); } finally { setBusy(0); }
     };
     const scoreColor = (n: number) => n >= 80 ? 'text-emerald-600' : n >= 50 ? 'text-amber-600' : 'text-red-600';
+    const [links, setLinks] = useState<Json>({});
+    const suggestLinks = async (id: number, apply: boolean) => {
+        try {
+            const r = await api('/admin-api/v1/seo/internal-links', {
+                method: 'POST', body: { entryId: id, apply },
+            });
+            setLinks({ ...links, [id]: r.suggestions });
+            if (apply) notify(r.applied
+                ? `已插入 ${r.applied} 条内链到草稿，发布后生效` : '没有可插入的内链');
+            else if (!r.suggestions.length) notify('暂无内链建议（正文与其它内容关联较弱）');
+        } catch (e: Json) { notify(e.message); }
+    };
+    const genAlt = async () => {
+        try {
+            const r = await api('/admin-api/v1/media/alt-generate', { method: 'POST', body: {} });
+            notify(r.updated
+                ? `已为 ${r.updated} 张图片生成 Alt（来源：${r.source === 'llm' ? 'AI' : '文件名推断'}）`
+                : '没有缺 Alt 的图片');
+        } catch (e: Json) { notify(e.message); }
+    };
     return <div className="space-y-4">
         <div>
             <h1 className="text-[26px] font-semibold tracking-tight">SEO / GEO</h1>
             <p className="mt-1 text-sm text-muted-foreground">
                 已发布内容 {data.total} 条 · 平均分 {data.average} · GEO 检查 FAQ/数据/结论句等 AI 引用就绪度；每页另有 .md 纯文本版供 AI 引擎抓取
             </p>
+        </div>
+        <div className={card}>
+            <div className="flex items-center justify-between gap-3">
+                <div>
+                    <h2 className="font-semibold">图片 Alt</h2>
+                    <p className="text-sm text-muted-foreground">为缺 Alt 的图片批量生成（AI 或文件名推断）。</p>
+                </div>
+                <Btn variant="primary" onClick={genAlt}>批量生成 Alt</Btn>
+            </div>
         </div>
         <div className={card}>
             {(data.items || []).map((it: Json) => (
@@ -1459,10 +1488,21 @@ function SeoGeo({ notify, go }: Json) {
                             ? <ul className="mt-1 space-y-0.5 text-sm text-muted-foreground">
                                 {it.issues.map((x: string) => <li key={x}>· {x}</li>)}</ul>
                             : <div className="mt-1 text-sm text-emerald-600">无问题</div>}
+                        {(links[it.id] || []).length > 0 && <div className="mt-2 text-sm">
+                            <span className="text-muted-foreground">建议内链：</span>
+                            {(links[it.id] as Json[]).map((l: Json) => (
+                                <span key={l.entryId} className="mr-2">
+                                    <a className="text-primary underline" href={l.url} target="_blank" rel="noreferrer">{l.title}</a>
+                                    <span className="text-xs text-muted-foreground"> ({l.score})</span>
+                                </span>
+                            ))}
+                            <Btn onClick={() => suggestLinks(it.id, true)}>插入到草稿</Btn>
+                        </div>}
                     </div>
                     <div className="flex shrink-0 gap-2">
                         <Btn onClick={() => generate(it.id)} disabled={busy === it.id}>
                             {busy === it.id ? '生成中…' : 'AI 生成'}</Btn>
+                        <Btn onClick={() => suggestLinks(it.id, false)}>内链建议</Btn>
                         <Btn onClick={() => go(`edit:${it.postType}:${it.id}`)}>编辑</Btn>
                     </div>
                 </div>

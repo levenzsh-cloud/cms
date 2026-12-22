@@ -136,3 +136,15 @@ base 支持 string/text/number/select/boolean/color。内容模型里选
 `{pluginId}/{id}` 即可使用，编辑器按 base 渲染（color 带取色器）。
 
 示例见 `plugins/cta-blocks/`（询盘 CTA、价格卡、品牌色、WhatsApp 号码）。
+
+
+## 定时任务（contributes.cron）
+
+```json
+"cron": [{ "id": "daily-digest", "tool": "inquiry.digest",
+           "every_minutes": 1440, "description": "每日生成询盘摘要" }]
+```
+
+宿主后台线程（30 秒周期）到期调用该工具，执行身份为
+`cron:{pluginId}/{id}`，能力严格等于插件获批权限（插件 ∩ 系统）。
+上次运行时间与结果记录在站点设置 `cronState`，禁用插件即停止调度。

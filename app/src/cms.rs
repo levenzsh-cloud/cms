@@ -81,6 +81,7 @@ cms.save();
 {
 let db = cms.db.clone();
 let storage = cms.storage.clone();
+let kernel = cms.kernel.clone();
 std::thread::spawn(move || loop {
 std::thread::sleep(std::time::Duration::from_secs(30));
 let changed = {
@@ -90,6 +91,44 @@ crate::full::process_due_jobs(&mut guard)
 if changed {
 let snapshot = db.lock().unwrap().clone();
 storage.save(&snapshot);
+}
+// 插件定时任务：到期调用工具，能力 = 插件获批权限
+let now = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+for cron in kernel.crons() {
+    let key = cron["key"].as_str().unwrap_or("").to_string();
+    let every = cron["everyMinutes"].as_u64().unwrap_or(60).max(1) as i64 * 60;
+    let last = {
+        let guard = db.lock().unwrap();
+        guard["settings"]["cronState"][&key]["lastRun"].as_i64().unwrap_or(0)
+    };
+    if now - last < every { continue; }
+    let perms: Vec<String> = cron["permissions"].as_array().cloned()
+        .unwrap_or_default().iter()
+        .filter_map(|v| v.as_str().map(|x| x.to_string())).collect();
+    let actor = cms_kernel::Actor {
+        label: format!("cron:{key}"),
+        role: "system".into(),
+        user_caps: perms.clone(),
+        plugin_caps: Some(perms),
+    };
+    let tool = cron["tool"].as_str().unwrap_or("").to_string();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all().build();
+    let result = match rt {
+        Ok(rt) => rt.block_on(kernel.call_tool(&tool, json!({"cron": key}), &actor))
+            .map(|_| "ok".to_string()).unwrap_or_else(|e| e),
+        Err(e) => e.to_string(),
+    };
+    {
+        let mut guard = db.lock().unwrap();
+        guard["settings"]["cronState"][&key] = json!({
+            "lastRun": now, "lastResult": result, "tool": tool,
+        });
+        let snapshot = guard.clone();
+        drop(guard);
+        storage.save(&snapshot);
+    }
 }
 });
 }
@@ -634,6 +673,9 @@ ctx.register_block(block.clone());
 }
 for ft in &manifest.contributes.field_types {
 ctx.register_field_type(ft.clone());
+}
+for cron in &manifest.contributes.cron {
+ctx.register_cron(cron.clone());
 }
 for widget in &manifest.contributes.widgets {
 if valid_pages.contains(&widget.page) {
