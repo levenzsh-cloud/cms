@@ -105,14 +105,36 @@ pub fn render_blocks(db: &Json, html: &str) -> String {
     out
 }
 
+/// 前台可见的集合类型：postTypes 中 kind=collection 且非询盘（询盘是内部数据，不公开）
+fn public_collection(db: &Json, slug: &str) -> Option<Json> {
+    if slug == "inquiry" { return None; }
+    db["postTypes"].as_array()?.iter()
+        .find(|t| t["slug"] == slug && t["kind"] == "collection" && t["deletedAt"].is_null()
+            && t["urlTemplate"].as_str().map(|u| !u.is_empty()).unwrap_or(false))
+        .cloned()
+}
+
+fn type_label(db: &Json, slug: &str) -> String {
+    match slug {
+        "product" => return "Products".into(),
+        "article" => return "Articles".into(),
+        _ => {}
+    }
+    public_collection(db, slug)
+        .and_then(|t| t["pluralName"].as_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| slug.to_string())
+}
+
 fn entry_view(db: &Json, e: &Json, locale_prefix: &str) -> Json {
     let d = if e["publishedData"].is_object() { &e["publishedData"] } else { &e["draftData"] };
     let body = d["body"].as_str().unwrap_or("");
-    let excerpt = d["excerpt"].as_str().map(|s| s.to_string())
+    let excerpt = d["excerpt"].as_str().filter(|s| !s.is_empty())
+        .or_else(|| d["summary"].as_str().filter(|s| !s.is_empty()))
+        .map(|s| s.to_string())
         .unwrap_or_else(|| strip_tags(body).chars().take(140).collect());
     json!({
         "id": e["id"], "slug": e["slug"], "type": e["postType"],
-        "typeLabel": if e["postType"] == "product" { "Products" } else { "Articles" },
+        "typeLabel": type_label(db, e["postType"].as_str().unwrap_or("")),
         "title": d["title"].as_str().unwrap_or("Untitled"),
         "excerpt": excerpt,
         "bodyHtml": render_blocks(db, &if body.contains('<') { body.to_string() } else { format!("<p>{}</p>", escape_html(body)) }),
@@ -243,6 +265,23 @@ fn render_uncached(db: &Json, path: &str) -> (u16, String) {
                 .iter().take(6).map(|e| entry_view(db, e, &prefix)).collect();
             ctx["products"] = json!(products);
             ctx["articles"] = json!(articles);
+            // 通用集合：主题可按 collections.<slug> 渲染任意内容类型（项目案例/型号/指南…）
+            let mut collections = serde_json::Map::new();
+            if let Some(types) = db["postTypes"].as_array() {
+                for t in types {
+                    let slug = t["slug"].as_str().unwrap_or("");
+                    if public_collection(db, slug).is_some() {
+                        let views: Vec<Json> = published(db, site_slug, slug, &locale, &default_locale)
+                            .iter().take(12).map(|e| entry_view(db, e, &prefix)).collect();
+                        collections.insert(slug.to_string(), json!(views));
+                    }
+                }
+            }
+            // 常用集合键恒存在（空数组），主题模板不必判 undefined
+            for key in ["project", "model", "guide", "product", "article"] {
+                collections.entry(key.to_string()).or_insert_with(|| json!([]));
+            }
+            ctx["collections"] = Json::Object(collections);
             ("home.html", 200,
              format!("{brand} — {}", settings["tagline"].as_str().unwrap_or("")),
              settings["heroSubtitle"].as_str().unwrap_or("").to_string(),
@@ -251,17 +290,17 @@ fn render_uncached(db: &Json, path: &str) -> (u16, String) {
                     "name":brand,"url":base_url,
                     "email":settings["contactEmail"]}))
         }
-        [ty] if *ty == "product" || *ty == "article" => {
+        [ty] if public_collection(db, ty).is_some() => {
             let entries: Vec<Json> = published(db, site_slug, ty, &locale, &default_locale)
                 .iter().map(|e| entry_view(db, e, &prefix)).collect();
-            let heading = if *ty == "product" { "Products" } else { "Articles" };
+            let heading = type_label(db, ty);
             ctx["entries"] = json!(entries);
             ctx["heading"] = json!(heading);
             ("list.html", 200, format!("{heading} — {brand}"),
              format!("{heading} from {brand}"), "website",
              json!({"@context":"https://schema.org","@type":"CollectionPage","name":heading}))
         }
-        [ty, slug] if *ty == "product" || *ty == "article" => {
+        [ty, slug] if public_collection(db, ty).is_some() => {
             let found = published(db, site_slug, ty, &locale, &default_locale)
                 .into_iter().find(|e| e["slug"] == *slug);
             match found {

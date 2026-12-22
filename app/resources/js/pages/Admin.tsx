@@ -1758,7 +1758,7 @@ function Operations({ notify }: Json) {
     return <div className="space-y-4">
         <h1 className="text-[26px] font-semibold tracking-tight">运维</h1>
         <TabsBar ariaLabel="运维分区" value={tab} onChange={setTab}
-            items={[['webhooks', 'Webhooks'], ['redirects', '重定向'], ['audit', '审计日志'], ['backup', '备份恢复']]
+            items={[['webhooks', 'Webhooks'], ['redirects', '重定向'], ['audit', '审计日志'], ['backup', '备份与导入']]
                 .map(([v, t]) => ({ value: v, label: t }))} />
         {tab === 'backup' && <div className={`${card} space-y-4`}>
             <div>
@@ -1792,6 +1792,30 @@ function Operations({ notify }: Json) {
                             } catch (err: Json) { notify(err.message); }
                         }} />
                 </label>
+            </div>
+            <div className="border-t pt-4">
+                <h2 className="font-semibold">导入演示 / 站点数据</h2>
+                <p className="mt-1 text-sm text-muted-foreground">
+                    选择 NDJSON 数据文件导入（演示数据在仓库 demo-data/ 目录，如 hospitality.ndjson）。
+                    已存在的条目自动跳过，可重复导入。</p>
+                <div className="mt-3 flex flex-wrap gap-2">
+                    <label className="inline-flex cursor-pointer items-center rounded-md border px-3.5 py-2 text-sm font-medium hover:bg-muted">
+                        选择数据文件导入（.ndjson）
+                        <input type="file" accept=".ndjson,.json,.txt" className="hidden"
+                            onChange={async (e) => {
+                                const f = e.target.files?.[0];
+                                if (!f) return;
+                                try {
+                                    const ndjson = await f.text();
+                                    const r = await api(`${apiBase}/import`,
+                                        { method: 'POST', body: { ndjson } });
+                                    notify(`导入完成：${JSON.stringify(r.counts)}，刷新页面查看`);
+                                } catch (err: Json) { notify(err.message); }
+                            }} />
+                    </label>
+                    <a className="inline-flex items-center rounded-md border px-3.5 py-2 text-sm font-medium hover:bg-muted"
+                        href={`${apiBase}/export`} target="_blank">导出站点数据 NDJSON</a>
+                </div>
             </div>
         </div>}
         {tab === 'webhooks' && <>
