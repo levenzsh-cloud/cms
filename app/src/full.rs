@@ -69,6 +69,13 @@ pub fn now() -> i64 {
         .unwrap_or(0)
 }
 
+pub fn rand_bytes(bytes: usize) -> Vec<u8> {
+    use rand_core::{OsRng, RngCore};
+    let mut buf = vec![0u8; bytes];
+    OsRng.fill_bytes(&mut buf);
+    buf
+}
+
 pub fn rand_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
@@ -489,7 +496,7 @@ fn public_user(u: &Json) -> Json {
     json!({"id": u["id"], "email": u["email"], "displayName": u["displayName"],
         "role": u["role"], "status": u["status"], "allowedPostTypes": u["allowedPostTypes"],
         "bio": u["bio"], "title": u["title"], "timezone": u["timezone"], "locale": u["locale"],
-        "createdAt": u["createdAt"]})
+        "createdAt": u["createdAt"], "mfaEnabled": u["totpEnabled"].as_bool().unwrap_or(false)})
 }
 
 fn caps_for_role(role: &str) -> Vec<String> {
@@ -893,6 +900,117 @@ fn seo_audit(db: &Json) -> Json {
             / items.len() as f64
     };
     json!({"average": (avg * 10.0).round() / 10.0, "total": items.len(), "items": items})
+}
+
+
+/* ---- TOTP MFA（RFC 6238，自研 SHA-1/HMAC/base32，无新依赖）---- */
+
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 { msg.push(0); }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[i*4], chunk[i*4+1], chunk[i*4+2], chunk[i*4+3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for i in 0..80 {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let tmp = a.rotate_left(5).wrapping_add(f).wrapping_add(e)
+                .wrapping_add(k).wrapping_add(w[i]);
+            e = d; d = c; c = b.rotate_left(30); b = a; a = tmp;
+        }
+        h[0] = h[0].wrapping_add(a); h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c); h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for i in 0..5 { out[i*4..i*4+4].copy_from_slice(&h[i].to_be_bytes()); }
+    out
+}
+
+fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
+    let mut k = if key.len() > 64 { sha1(key).to_vec() } else { key.to_vec() };
+    k.resize(64, 0);
+    let ipad: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
+    let opad: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
+    let mut inner = ipad; inner.extend_from_slice(data);
+    let inner_hash = sha1(&inner);
+    let mut outer = opad; outer.extend_from_slice(&inner_hash);
+    sha1(&outer)
+}
+
+const B32: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+fn base32_encode(data: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in data.chunks(5) {
+        let mut buf = [0u8; 5];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        let n = u64::from_be_bytes([0, 0, 0, buf[0], buf[1], buf[2], buf[3], buf[4]]);
+        let chars = (chunk.len() * 8 + 4) / 5;
+        for i in 0..chars {
+            out.push(B32[((n >> (35 - i * 5)) & 31) as usize] as char);
+        }
+    }
+    out
+}
+fn base32_decode(s: &str) -> Vec<u8> {
+    let mut bits: u64 = 0;
+    let mut nbits = 0;
+    let mut out = Vec::new();
+    for c in s.chars() {
+        let v = match c {
+            'A'..='Z' => c as u64 - 'A' as u64,
+            '2'..='7' => c as u64 - '2' as u64 + 26,
+            _ => continue,
+        };
+        bits = (bits << 5) | v;
+        nbits += 5;
+        if nbits >= 8 {
+            nbits -= 8;
+            out.push((bits >> nbits) as u8);
+        }
+    }
+    out
+}
+
+fn totp_code(secret_b32: &str, at: i64) -> String {
+    let key = base32_decode(secret_b32);
+    let counter = (at / 30) as u64;
+    let hash = hmac_sha1(&key, &counter.to_be_bytes());
+    let offset = (hash[19] & 0x0f) as usize;
+    let code = ((hash[offset] as u32 & 0x7f) << 24)
+        | ((hash[offset + 1] as u32) << 16)
+        | ((hash[offset + 2] as u32) << 8)
+        | (hash[offset + 3] as u32);
+    format!("{:06}", code % 1_000_000)
+}
+
+fn totp_match(secret_b32: &str, code: &str) -> Option<i64> {
+    let code = code.trim();
+    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let t = now();
+    [-30, 0, 30].iter()
+        .find(|off| totp_code(secret_b32, t + *off) == code)
+        .map(|off| (t + off) / 30)
+}
+
+fn totp_verify(secret_b32: &str, code: &str) -> bool {
+    totp_match(secret_b32, code).is_some()
 }
 
 /// 任务队列：持久化在 db.jobs，后台线程周期处理（webhook 重试等）。
@@ -1559,6 +1677,17 @@ async fn admin(
                             stored["salt"] = json!("");
                         }
                     }
+                    if u["totpEnabled"].as_bool().unwrap_or(false) {
+                        let mfa_token = rand_hex(24);
+                        if let Some(stored) = db["users"].as_array_mut().unwrap()
+                            .iter_mut().find(|x| x["id"] == u["id"])
+                        {
+                            stored["mfaTokenHash"] = json!(sha256_hex(&mfa_token));
+                            stored["mfaExpiresAt"] = json!(now() + 300);
+                            stored["mfaAttempts"] = json!(0);
+                        }
+                        return ok(json!({"mfaRequired": true, "mfaToken": mfa_token}));
+                    }
                     let token = rand_hex(32);
                     db["sessions"].as_array_mut().unwrap().push(json!({
                         "tokenHash": sha256_hex(&token), "userId": u["id"],
@@ -1582,6 +1711,76 @@ async fn admin(
                 }
                 _ => return fail(401, "bad_credentials", "邮箱或密码不正确"),
             }
+        }
+        ("POST", [p, s]) if p == "auth" && s == "mfa" => {
+            let mut db = cms.db.lock().unwrap();
+            ensure_db(&mut db);
+            let hash = sha256_hex(body["mfaToken"].as_str().unwrap_or(""));
+            let code = body["code"].as_str().unwrap_or("").trim().to_string();
+            let user = arr(&db, "users").into_iter().find(|u|
+                u["mfaTokenHash"] == hash
+                && u["mfaExpiresAt"].as_i64().unwrap_or(0) > now()
+                && u["status"] == "active");
+            let Some(u) = user else {
+                return fail(401, "mfa_expired", "验证已过期，请重新登录");
+            };
+            let secret = u["totpSecret"].as_str().unwrap_or("");
+            let recovery_ok = u["recoveryCodeHashes"].as_array()
+                .map(|hs| hs.iter().any(|h| h == &sha256_hex(&code))).unwrap_or(false);
+            // 防重放：同一时间步的验证码只能用一次
+            let matched = totp_match(secret, &code)
+                .filter(|c| *c > u["totpLastCounter"].as_i64().unwrap_or(0));
+            if matched.is_none() && !recovery_ok {
+                // 限流：单个临时令牌最多试 5 次；累计失败 15 次锁账号 15 分钟，
+                // 防止拿着密码反复换令牌爆破 6 位验证码
+                let mut locked = false;
+                if let Some(stored) = db["users"].as_array_mut().unwrap()
+                    .iter_mut().find(|x| x["id"] == u["id"])
+                {
+                    let attempts = stored["mfaAttempts"].as_i64().unwrap_or(0) + 1;
+                    stored["mfaAttempts"] = json!(attempts);
+                    let fails = stored["mfaFailures"].as_i64().unwrap_or(0) + 1;
+                    stored["mfaFailures"] = json!(fails);
+                    if attempts >= 5 {
+                        stored["mfaTokenHash"] = Json::Null;
+                        stored["mfaExpiresAt"] = json!(0);
+                    }
+                    if fails >= 15 {
+                        stored["lockedUntil"] = json!(now() + 900);
+                        stored["mfaFailures"] = json!(0);
+                        locked = true;
+                    }
+                }
+                audit(&mut db, &format!("user:{}", u["email"].as_str().unwrap_or("")),
+                      "auth.mfa_failed", "session", "");
+                if locked {
+                    return fail(429, "locked", "验证码失败次数过多，账号已临时锁定，请稍后再试");
+                }
+                return fail(401, "bad_code", "验证码不正确");
+            }
+            if let Some(stored) = db["users"].as_array_mut().unwrap()
+                .iter_mut().find(|x| x["id"] == u["id"])
+            {
+                stored["mfaTokenHash"] = Json::Null;
+                stored["mfaExpiresAt"] = json!(0);
+                stored["mfaAttempts"] = json!(0);
+                stored["mfaFailures"] = json!(0);
+                if let Some(c) = matched { stored["totpLastCounter"] = json!(c); }
+                if recovery_ok {
+                    // 恢复码一次性：用掉即移除
+                    let used = sha256_hex(&code);
+                    stored["recoveryCodeHashes"] = json!(
+                        stored["recoveryCodeHashes"].as_array().cloned().unwrap_or_default()
+                            .into_iter().filter(|h| h != &used).collect::<Vec<_>>());
+                }
+            }
+            let token = rand_hex(32);
+            db["sessions"].as_array_mut().unwrap().push(json!({
+                "tokenHash": sha256_hex(&token), "userId": u["id"],
+                "createdAt": now(), "expiresAt": now() + 7 * 86400}));
+            audit(&mut db, &format!("user:{}", u["email"].as_str().unwrap_or("")),
+                  "auth.login", "session", if recovery_ok { "mfa-recovery" } else { "mfa" });
+            return ok(json!({"token": token, "user": public_user(&u)}));
         }
         ("POST", [p, s]) if p == "auth" && s == "forgot-password" => {
             let mut db = cms.db.lock().unwrap();
@@ -1662,6 +1861,84 @@ async fn admin(
     }
 
     match (method, parts) {
+        ("POST", [p, s2, act]) if p == "auth" && s2 == "mfa"
+            && (act == "setup" || act == "enable" || act == "disable") => {
+            let Some(me) = &auth.user else { return fail(401, "unauthorized", "请先登录") };
+            let mut db = cms.db.lock().unwrap();
+            let uid = me["id"].clone();
+            let already_enabled = arr(&db, "users").into_iter()
+                .find(|u| u["id"] == uid)
+                .map(|u| u["totpEnabled"].as_bool().unwrap_or(false))
+                .unwrap_or(false);
+            if already_enabled && act != "disable" {
+                return fail(409, "mfa_enabled",
+                    "MFA 已启用；如需换绑，请先用密码+验证码停用再重新绑定");
+            }
+            match act.as_str() {
+                "setup" => {
+                    let secret = base32_encode(&rand_bytes(20));
+                    if let Some(stored) = db["users"].as_array_mut().unwrap()
+                        .iter_mut().find(|u| u["id"] == uid)
+                    {
+                        stored["totpPendingSecret"] = json!(secret);
+                    }
+                    let email = me["email"].as_str().unwrap_or("");
+                    return ok(json!({"secret": secret,
+                        "otpauthUrl": format!(
+                            "otpauth://totp/LumenCMS:{email}?secret={secret}&issuer=LumenCMS&digits=6&period=30")}));
+                }
+                "enable" => {
+                    let code = body["code"].as_str().unwrap_or("");
+                    let pending = arr(&db, "users").into_iter()
+                        .find(|u| u["id"] == uid)
+                        .and_then(|u| u["totpPendingSecret"].as_str().map(|s| s.to_string()))
+                        .unwrap_or_default();
+                    if pending.is_empty() || !totp_verify(&pending, code) {
+                        return fail(400, "bad_code", "验证码不正确，请用验证器 App 重新输入");
+                    }
+                    let recovery: Vec<String> = (0..8)
+                        .map(|_| format!("{}-{}", &rand_hex(4), &rand_hex(4))).collect();
+                    if let Some(stored) = db["users"].as_array_mut().unwrap()
+                        .iter_mut().find(|u| u["id"] == uid)
+                    {
+                        stored["totpSecret"] = json!(pending);
+                        stored["totpPendingSecret"] = Json::Null;
+                        stored["totpEnabled"] = json!(true);
+                        stored["totpLastCounter"] =
+                            json!(totp_match(&pending, code).unwrap_or(0));
+                        stored["recoveryCodeHashes"] = json!(
+                            recovery.iter().map(|c| sha256_hex(c)).collect::<Vec<_>>());
+                    }
+                    audit(&mut db, &auth.actor, "auth.mfa_enable", "account", "");
+                    return ok(json!({"ok": true, "recoveryCodes": recovery,
+                        "note": "恢复码只显示一次，请妥善保存；每个只能用一次"}));
+                }
+                _ => {
+                    let password = body["password"].as_str().unwrap_or("");
+                    let code = body["code"].as_str().unwrap_or("");
+                    let user = arr(&db, "users").into_iter().find(|u| u["id"] == uid);
+                    let Some(u) = user else { return fail(404, "not_found", "用户不存在") };
+                    let recovery_ok = u["recoveryCodeHashes"].as_array()
+                        .map(|hs| hs.iter().any(|h| h == &sha256_hex(code.trim())))
+                        .unwrap_or(false);
+                    if !verify_password(&u, password)
+                        || (!totp_verify(u["totpSecret"].as_str().unwrap_or(""), code)
+                            && !recovery_ok) {
+                        return fail(400, "bad_credentials", "密码或验证码不正确");
+                    }
+                    if let Some(stored) = db["users"].as_array_mut().unwrap()
+                        .iter_mut().find(|x| x["id"] == uid)
+                    {
+                        stored["totpEnabled"] = json!(false);
+                        stored["totpSecret"] = Json::Null;
+                        stored["totpPendingSecret"] = Json::Null;
+                        stored["recoveryCodeHashes"] = json!([]);
+                    }
+                    audit(&mut db, &auth.actor, "auth.mfa_disable", "account", "");
+                    return ok(json!({"ok": true}));
+                }
+            }
+        }
         ("GET", [p, s]) if p == "auth" && s == "me" => {
             return ok(json!({"user": auth.user.as_ref().map(public_user),
                              "caps": auth.caps, "role": auth.role}));
@@ -1947,11 +2224,17 @@ async fn admin(
                 db["settings"]["activeTheme"] = json!(id);
             }
             if body["settings"].is_object() {
-                if db["settings"]["themeSettings"].is_null() {
-                    db["settings"]["themeSettings"] = json!({});
+                // 设置按主题隔离存储
+                let active = db["settings"]["activeTheme"].as_str()
+                    .unwrap_or("trade-basic").to_string();
+                if db["settings"]["themeSettingsByTheme"].is_null() {
+                    db["settings"]["themeSettingsByTheme"] = json!({});
+                }
+                if db["settings"]["themeSettingsByTheme"][&active].is_null() {
+                    db["settings"]["themeSettingsByTheme"][&active] = json!({});
                 }
                 for (k, v) in body["settings"].as_object().unwrap() {
-                    db["settings"]["themeSettings"][k] = v.clone();
+                    db["settings"]["themeSettingsByTheme"][&active][k] = v.clone();
                 }
             }
             audit(&mut db, &auth.actor, "theme.update", "theme", "");
@@ -2031,7 +2314,20 @@ async fn admin(
                     }
                     return ok(json!({"ok": true, "devResetToken": token}));
                 }
-                "reset-mfa" => return ok(json!({"ok": true, "note": "MFA 后置，暂无绑定"})),
+                "reset-mfa" => {
+                    if let Some(u) = db["users"].as_array_mut().unwrap()
+                        .iter_mut().find(|u| u["id"].to_string() == *id)
+                    {
+                        u["totpEnabled"] = json!(false);
+                        u["totpSecret"] = Json::Null;
+                        u["totpPendingSecret"] = Json::Null;
+                        u["recoveryCodeHashes"] = json!([]);
+                        u["mfaTokenHash"] = Json::Null;
+                        u["mfaExpiresAt"] = json!(0);
+                    }
+                    audit(&mut db, &auth.actor, "user.reset_mfa", id, "");
+                    return ok(json!({"ok": true, "note": "已清除该用户的 MFA 绑定"}));
+                }
                 _ => return fail(404, "not_found", "操作不存在"),
             }
         }
@@ -2089,7 +2385,7 @@ async fn admin(
                 "planes": ["admin", "agent", "delivery", "mcp"],
                 "storage": cms.storage.describe(),
                 "mediaStorage": "local disk (/media-files/)",
-                "auth": {"password": true, "mfa": false, "passkey": false, "oidc": false},
+                "auth": {"password": true, "mfa": true, "passkey": false, "oidc": false},
                 "ai": {"providersConfigured": cms.db.lock().unwrap()["aiSettings"]["providers"].as_array().map(|a| a.len()).unwrap_or(0)},
                 "collab": false
             }));

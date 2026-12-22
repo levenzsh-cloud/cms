@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="column">
+  {% for a in articles %}
+    {% if loop.first %}
+    <article class="featured">
+      <div class="kicker">Latest essay</div>
+      <h1><a href="{{ a.url | safe }}">{{ a.title }}</a></h1>
+      <p class="lede">{{ a.excerpt }}</p>
+      <a class="read-more" href="{{ a.url | safe }}">Continue reading →</a>
+    </article>
+    {% else %}
+    <article class="post-row">
+      <h2><a href="{{ a.url | safe }}">{{ a.title }}</a></h2>
+      <p>{{ a.excerpt }}</p>
+    </article>
+    {% endif %}
+  {% else %}
+    <p class="empty">No essays yet.</p>
+  {% endfor %}
+  {% if products %}
+  <section class="shelf">
+    <div class="kicker">From the workshop</div>
+    <div class="shelf-grid">
+      {% for p in products %}
+      <a class="shelf-card" href="{{ p.url | safe }}">
+        {% if p.image %}<img src="{{ p.image | safe }}" alt="{{ p.title }}" loading="lazy">{% endif %}
+        <h3>{{ p.title }}</h3>
+        <p>{{ p.excerpt }}</p>
+      </a>
+      {% endfor %}
+    </div>
+  </section>
+  {% endif %}
+</div>
+{% endblock %}

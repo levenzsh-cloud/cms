@@ -158,13 +158,15 @@ pub async fn plane(request: Request) -> Response {
     let cms = cms();
     let mut auth = crate::full::authenticate(&cms, &token);
     if auth.user.is_none() && auth.api_key.is_none() {
-        if let Some(role) = request.header("x-role") {
-            // 本地演示模式：显式 x-role 头（生产应关闭，见 README）
+        if std::env::var("CMS_ALLOW_ROLE_HEADER").as_deref() == Ok("1") {
+            if let Some(role) = request.header("x-role") {
+            // 本地演示模式：仅 CMS_ALLOW_ROLE_HEADER=1 时生效（dev.sh 设置，生产勿开）
             auth.role = role.to_string();
             auth.actor = format!("demo:{role}");
             auth.caps = cms_kernel::role_caps(role).iter().map(|s| s.to_string()).collect();
             auth.user = Some(json!({"id": 0, "email": "demo@local", "role": role,
                                     "displayName": "演示用户", "status": "active"}));
+            }
         }
     }
     let idem = request.header("idempotency-key").map(|s| s.to_string());

@@ -34,4 +34,6 @@ if [ "${CMS_DEV_NO_SERVE:-}" = "1" ]; then
   exit 0
 fi
 echo "==> 启动 http://localhost:8000 （Ctrl+C 停止）"
+# 本地演示：允许 x-role 头（生产部署请勿设置此变量）
+export CMS_ALLOW_ROLE_HEADER="${CMS_ALLOW_ROLE_HEADER:-1}"
 cd app && exec ../target/debug/cms-app serve

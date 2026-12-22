@@ -1624,6 +1624,57 @@ function Settings({ notify, reloadSchema }: Json) {
     </div>;
 }
 
+function MfaSection({ user, notify }: Json) {
+    const [enabled, setEnabled] = useState(!!user?.mfaEnabled);
+    const [setup, setSetup] = useState<Json>(null);
+    const [code, setCode] = useState('');
+    const [recovery, setRecovery] = useState<string[]>([]);
+    const [pw, setPw] = useState('');
+    const start = async () => {
+        try { setSetup(await api('/admin-api/v1/auth/mfa/setup', { method: 'POST', body: {} })); }
+        catch (e: Json) { notify(e.message); }
+    };
+    const enable = async () => {
+        try {
+            const r = await api('/admin-api/v1/auth/mfa/enable', { method: 'POST', body: { code } });
+            setEnabled(true); setSetup(null); setRecovery(r.recoveryCodes || []);
+            notify('MFA 已启用');
+        } catch (e: Json) { notify(e.message); }
+    };
+    const disable = async () => {
+        try {
+            await api('/admin-api/v1/auth/mfa/disable', { method: 'POST', body: { password: pw, code } });
+            setEnabled(false); setRecovery([]); notify('MFA 已停用');
+        } catch (e: Json) { notify(e.message); }
+    };
+    return <div className={card}>
+        <h2 className="mb-1 font-semibold">双因素认证（TOTP）{enabled && <Badge className="ml-2">已启用</Badge>}</h2>
+        <p className="mb-3 text-sm text-muted-foreground">用 Google Authenticator / 1Password 等验证器 App 扫码绑定，登录时多一层验证码。</p>
+        {recovery.length > 0 && <div className="mb-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm dark:bg-amber-950/30">
+            <div className="mb-1 font-medium">恢复码（只显示一次，每个只能用一次）</div>
+            <div className="grid grid-cols-2 gap-1 font-mono">{recovery.map((c) => <span key={c}>{c}</span>)}</div>
+        </div>}
+        {!enabled && !setup && <Btn variant="primary" onClick={start}>启用 MFA</Btn>}
+        {!enabled && setup && <div className="space-y-3">
+            <div className="text-sm">在验证器 App 中手动添加密钥：</div>
+            <code className="block break-all rounded bg-muted p-3 font-mono text-sm">{setup.secret}</code>
+            <code className="block break-all rounded bg-muted p-3 font-mono text-xs">{setup.otpauthUrl}</code>
+            <div className="flex gap-2">
+                <TextInput className="max-w-48" placeholder="6 位验证码" value={code}
+                    onChange={(e: Json) => setCode(e.target.value)} />
+                <Btn variant="primary" onClick={enable}>确认启用</Btn>
+            </div>
+        </div>}
+        {enabled && <div className="flex flex-wrap gap-2">
+            <TextInput type="password" className="max-w-48" placeholder="当前密码" value={pw}
+                onChange={(e: Json) => setPw(e.target.value)} />
+            <TextInput className="max-w-48" placeholder="6 位验证码" value={code}
+                onChange={(e: Json) => setCode(e.target.value)} />
+            <Btn variant="danger" onClick={disable}>停用 MFA</Btn>
+        </div>}
+    </div>;
+}
+
 function Account({ user, notify }: Json) {
     const [profile, setProfile] = useState<Json>(user || {});
     const [pw, setPw] = useState({ current: '', next: '' });
@@ -1657,8 +1708,8 @@ function Account({ user, notify }: Json) {
                     } catch (e: Json) { notify(e.message); }
                 }}>修改</Btn>
             </div>
-            <p className="mt-3 text-sm text-muted-foreground">两步验证 / Passkey / OIDC：后置（见 docs/OVERT-MAPPING.md）。</p>
         </div>
+        <MfaSection user={user} notify={notify} />
     </div>;
 }
 
@@ -1960,6 +2011,8 @@ function AuthGate({ onDone, notify }: Json) {
     const [setupRequired, setSetupRequired] = useState<boolean | null>(null);
     const [form, setForm] = useState({ email: '', password: '', displayName: '', setupToken: '' });
     const [mode, setMode] = useState('login');
+    const [mfaToken, setMfaToken] = useState('');
+    const [mfaCode, setMfaCode] = useState('');
     useEffect(() => {
         api('/admin-api/v1/auth/status').then((d) => setSetupRequired(d.setupRequired)).catch(() => setSetupRequired(false));
     }, []);
@@ -1975,8 +2028,15 @@ function AuthGate({ onDone, notify }: Json) {
                     body: { token: form.setupToken, password: form.password } });
                 notify('密码已重置，请登录'); setMode('login'); return;
             }
+            if (mode === 'mfa') {
+                const r = await api('/admin-api/v1/auth/mfa', { method: 'POST',
+                    body: { mfaToken, code: mfaCode } });
+                localStorage.setItem('cms-token', r.token);
+                onDone(r.user); return;
+            }
             const path = setupRequired ? '/admin-api/v1/auth/setup' : '/admin-api/v1/auth/login';
             const r = await api(path, { method: 'POST', body: form });
+            if (r.mfaRequired) { setMfaToken(r.mfaToken); setMode('mfa'); return; }
             localStorage.setItem('cms-token', r.token);
             onDone(r.user);
         } catch (e: Json) { notify(e.message); }
@@ -1993,6 +2053,11 @@ function AuthGate({ onDone, notify }: Json) {
                     <p className="mt-1 text-sm text-muted-foreground">{setupRequired ? '首次运行：创建 Owner 账号' : '登录后台继续'}</p>
                 </div>
             </div>
+            {mode === 'mfa' ? <>
+                <p className="text-center text-sm text-muted-foreground">输入验证器 App 的 6 位验证码（或恢复码）</p>
+                <TextInput placeholder="6 位验证码" value={mfaCode} autoFocus
+                    onChange={(e) => setMfaCode(e.target.value)} />
+            </> : <>
             <TextInput  placeholder="邮箱" value={form.email}
                 onChange={(e) => setForm({ ...form, email: e.target.value })} />
             {mode !== 'forgot' && <TextInput type="password"  placeholder="密码（≥8 位）" value={form.password}
@@ -2005,8 +2070,9 @@ function AuthGate({ onDone, notify }: Json) {
             </>}
             {mode === 'reset' && <TextInput  placeholder="重置 token" value={form.setupToken}
                 onChange={(e) => setForm({ ...form, setupToken: e.target.value })} />}
+            </>}
             <Btn variant="primary" className="w-full" onClick={submit}>
-                {setupRequired ? '创建 Owner 并进入' : mode === 'forgot' ? '发送重置' : mode === 'reset' ? '重置密码' : '登录'}</Btn>
+                {setupRequired ? '创建 Owner 并进入' : mode === 'mfa' ? '验证并登录' : mode === 'forgot' ? '发送重置' : mode === 'reset' ? '重置密码' : '登录'}</Btn>
             {!setupRequired && <div className="flex justify-between text-sm">
                 <Btn variant="ghost" className="text-primary" onClick={() => setMode(mode === 'forgot' ? 'login' : 'forgot')}>
                     {mode === 'forgot' ? '返回登录' : '忘记密码'}</Btn>

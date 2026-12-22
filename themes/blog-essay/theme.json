@@ -1,0 +1,25 @@
+{
+  "id": "blog-essay",
+  "name": "Blog Essay",
+  "version": "1.0.0",
+  "description": "编辑型博客主题：衬线标题、窄栏阅读、文章优先，适合内容站与品牌专栏",
+  "templates": { "home": "home.html", "list": "list.html", "detail": "detail.html", "404": "404.html" },
+  "settingsDefaults": {
+    "brand": "The Essay",
+    "tagline": "Notes on work, trade and craft",
+    "about": "A small publication about building products for the world.",
+    "author": "Editorial Team",
+    "primaryColor": "#b45309",
+    "contactEmail": "hello@example.com",
+    "whatsapp": "",
+    "address": ""
+  },
+  "settingsSchema": [
+    { "key": "brand", "label": "刊名", "type": "string" },
+    { "key": "tagline", "label": "标语", "type": "string" },
+    { "key": "about", "label": "关于（页脚）", "type": "text" },
+    { "key": "author", "label": "作者署名", "type": "string" },
+    { "key": "primaryColor", "label": "主色", "type": "color" },
+    { "key": "contactEmail", "label": "联系邮箱", "type": "string" }
+  ]
+}

@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="{{ locale }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ seo.title }}</title>
+<meta name="description" content="{{ seo.description }}">
+<link rel="canonical" href="{{ seo.canonical | safe }}">
+{% for alt in seo.hreflang %}<link rel="alternate" hreflang="{{ alt.locale }}" href="{{ alt.url | safe }}">
+{% endfor %}<meta property="og:type" content="{{ seo.ogType }}">
+<meta property="og:title" content="{{ seo.title }}">
+<meta property="og:description" content="{{ seo.description }}">
+<meta property="og:url" content="{{ seo.canonical }}">
+{% if seo.ogImage %}<meta property="og:image" content="{{ seo.ogImage | safe }}">{% endif %}
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="/theme-assets/style.css">
+<style>:root{--brand:{{ settings.primaryColor }}}</style>
+<script type="application/ld+json">{{ seo.jsonLd | safe }}</script>
+</head>
+<body>
+<header class="masthead">
+  <div class="masthead-inner">
+    <a class="wordmark" href="{{ homeUrl | safe }}">{{ settings.brand }}</a>
+    <p class="tagline">{{ settings.tagline }}</p>
+    <nav class="nav">
+      <a href="{{ homeUrl | safe }}">Home</a>
+      <a href="{{ localePrefix | safe }}/article">Essays</a>
+      <a href="{{ localePrefix | safe }}/product">Products</a>
+      <a href="#contact">Contact</a>
+      <span class="lang">{% for l in locales %}<a href="{{ l.url | safe }}"{% if l.active %} class="active"{% endif %}>{{ l.label }}</a>{% endfor %}</span>
+    </nav>
+  </div>
+</header>
+<main>{% block content %}{% endblock %}</main>
+<footer class="colophon" id="contact">
+  <div class="colophon-inner">
+    <div class="colophon-brand">{{ settings.brand }}</div>
+    <p>{{ settings.about }}</p>
+    <form id="inquiry-form" class="contact-form">
+      <input type="hidden" name="locale" value="{{ locale }}">
+      <input type="hidden" name="page" value="{{ seo.canonical }}">
+      <input name="name" placeholder="Your name" required>
+      <input name="email" type="email" placeholder="Email" required>
+      <input name="company" placeholder="Company (optional)">
+      <input name="country" placeholder="Country">
+      <textarea name="message" rows="3" placeholder="Write to us…" required></textarea>
+      <button type="submit">Send</button>
+      <p id="inquiry-msg" hidden></p>
+    </form>
+    <div class="fineprint">© {{ year }} {{ settings.brand }} · {{ settings.contactEmail }}</div>
+  </div>
+</footer>
+{% if settings.whatsapp %}<a class="whatsapp-float" href="https://wa.me/{{ settings.whatsapp }}" target="_blank" rel="noopener">WhatsApp</a>{% endif %}
+// 第一方埋点 + UTM 双触点归因（数据存本站，不依赖第三方）
+(function () {
+  const qs = new URLSearchParams(location.search);
+  const utm = {};
+  ['source','medium','campaign','term','content'].forEach(k => {
+    const v = qs.get('utm_' + k); if (v) utm[k] = v;
+  });
+  const touch = { utm, referrer: document.referrer || '', landing: location.pathname, at: Date.now() };
+  try {
+    if (!localStorage.getItem('cms_first_touch')) localStorage.setItem('cms_first_touch', JSON.stringify(touch));
+    if (Object.keys(utm).length || document.referrer) localStorage.setItem('cms_last_touch', JSON.stringify(touch));
+    if (!localStorage.getItem('cms_visitor')) localStorage.setItem('cms_visitor', Math.random().toString(36).slice(2) + Date.now().toString(36));
+    if (!sessionStorage.getItem('cms_session')) sessionStorage.setItem('cms_session', Math.random().toString(36).slice(2));
+  } catch (e) {}
+  const visitor = (() => { try { return localStorage.getItem('cms_visitor') || ''; } catch { return ''; } })();
+  const session = (() => { try { return sessionStorage.getItem('cms_session') || ''; } catch { return ''; } })();
+  window.__cmsAttribution = () => {
+    try {
+      return {
+        firstTouch: JSON.parse(localStorage.getItem('cms_first_touch') || 'null'),
+        lastTouch: JSON.parse(localStorage.getItem('cms_last_touch') || 'null') ||
+                   JSON.parse(localStorage.getItem('cms_first_touch') || 'null'),
+        visitor,
+      };
+    } catch { return { visitor }; }
+  };
+  const send = (event) => {
+    const payload = JSON.stringify({ event, path: location.pathname,
+      locale: document.documentElement.lang, referrer: document.referrer || '',
+      utm, visitor, session });
+    if (navigator.sendBeacon) navigator.sendBeacon('/collect', new Blob([payload], {type: 'application/json'}));
+    else fetch('/collect', { method: 'POST', headers: {'content-type':'application/json'}, body: payload, keepalive: true }).catch(() => {});
+  };
+  send('pageview');
+  if (/\/(product)\/[^/]+$/.test(location.pathname)) send('product_view');
+  document.querySelectorAll('.whatsapp-float').forEach(el =>
+    el.addEventListener('click', () => send('whatsapp_click')));
+})();
+document.getElementById('inquiry-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const data = Object.fromEntries(new FormData(e.target).entries());
+  data.attribution = window.__cmsAttribution ? window.__cmsAttribution() : null;
+  const msg = document.getElementById('inquiry-msg');
+  try {
+    const r = await fetch('/inquiry', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(data)});
+    msg.hidden = false;
+    msg.textContent = r.ok ? 'Thank you! We will reply within one business day.' : 'Please check the form and try again.';
+    if (r.ok) e.target.reset();
+  } catch { msg.hidden = false; msg.textContent = 'Network error, please try again.'; }
+});
+</script>
+</body>
+</html>

@@ -36,7 +36,12 @@ pub fn active_theme(db: &Json) -> (String, Json, Json) {
     let meta = list_themes().into_iter().find(|t| t["id"] == id.as_str())
         .unwrap_or_else(|| json!({"id": id, "templates": {}, "settingsDefaults": {}}));
     let mut settings = meta["settingsDefaults"].clone();
-    if let Some(saved) = db["settings"]["themeSettings"].as_object() {
+    // 设置按主题隔离；旧版扁平 themeSettings 视为 trade-basic 的设置（兼容迁移）
+    let saved = db["settings"]["themeSettingsByTheme"][&id].as_object().cloned()
+        .or_else(|| if id == "trade-basic" {
+            db["settings"]["themeSettings"].as_object().cloned()
+        } else { None });
+    if let Some(saved) = saved {
         for (k, v) in saved {
             settings[k] = v.clone();
         }

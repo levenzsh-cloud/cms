@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block content %}
+<article class="column essay">
+  <nav class="crumbs"><a href="{{ homeUrl | safe }}">Home</a> / <a href="{{ localePrefix | safe }}/{{ entry.type }}">{{ entry.typeLabel }}</a></nav>
+  <h1>{{ entry.title }}</h1>
+  <div class="byline">By {{ settings.author }}{% if entry.sku %} · SKU {{ entry.sku }}{% endif %}</div>
+  {% if entry.image %}<img class="hero-img" src="{{ entry.image | safe }}" alt="{{ entry.title }}">{% endif %}
+  <div class="body">{{ entry.bodyHtml | safe }}</div>
+  {% if faq %}<section class="faq"><h2>FAQ</h2>
+  {% for f in faq %}<details><summary>{{ f.q }}</summary><p>{{ f.a }}</p></details>{% endfor %}
+  </section>{% endif %}
+</article>
+{% if related %}
+<div class="column">
+  <section class="shelf">
+    <div class="kicker">More to read</div>
+    {% for e in related %}
+    <article class="post-row">
+      <h2><a href="{{ e.url | safe }}">{{ e.title }}</a></h2>
+      <p>{{ e.excerpt }}</p>
+    </article>
+    {% endfor %}
+  </section>
+</div>
+{% endif %}
+{% endblock %}
