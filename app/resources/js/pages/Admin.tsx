@@ -2403,6 +2403,19 @@ function Settings({ notify, reloadSchema }: Json) {
                 }}>Schema Pull</Btn>
             </div>
             {codegen && <pre className="mt-3 max-h-64 overflow-auto rounded bg-muted/50 p-3 text-xs ">{codegen}</pre>}
+            <div className="mt-3 flex items-center gap-2 text-sm">
+                <label className={btn + ' cursor-pointer'}>
+                    选择数据文件导入（.ndjson）
+                    <input type="file" accept=".ndjson,.json,.txt" className="hidden"
+                        onChange={async (e) => {
+                            const f = e.target.files?.[0];
+                            if (!f) return;
+                            setImportText(await f.text());
+                            notify(`已载入 ${f.name}，点「导入」写入（或先 Dry-run 预检）`);
+                        }} />
+                </label>
+                <span className="text-muted-foreground">演示数据在仓库 demo-data/ 目录</span>
+            </div>
             <TextArea className="mt-3 font-mono" rows={5} placeholder="粘贴 NDJSON 导入…"
                 value={importText} onChange={(e) => setImportText(e.target.value)} />
             <div className="mt-2 flex gap-2">
