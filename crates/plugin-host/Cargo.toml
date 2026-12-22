@@ -5,5 +5,4 @@ edition = "2021"
 
 [dependencies]
 lumen = { git = "https://github.com/lucid-softworks/lumen", rev = "02c22148ad3145968936f47e9f41de893d012bf0", features = ["embed"], default-features = false }
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"

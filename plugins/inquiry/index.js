@@ -22,6 +22,13 @@ module.exports = {
           {day: "周四", count: 24}, {day: "周五", count: 21}, {day: "周六", count: 8},
           {day: "周日", count: 6}]};
     },
+    "inquiry.lifecycle": async (params, ctx) => {
+      const log = (await ctx.kv.get("lifecycleLog")) || [];
+      log.push({ at: new Date().toISOString(),
+        from: params.fromVersion || null, to: params.toVersion || null });
+      await ctx.kv.set("lifecycleLog", log);
+      return { ok: true, entries: log.length };
+    },
     "inquiry.digest": async (params, ctx) => {
       const items = await load(ctx);
       const digest = {

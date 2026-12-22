@@ -103,6 +103,12 @@
         "risk": "write",
         "cap": "inquiry:write",
         "description": "生成询盘日报摘要（定时任务调用）"
+      },
+      {
+        "name": "inquiry.lifecycle",
+        "risk": "write",
+        "cap": "inquiry:write",
+        "description": "生命周期钩子（安装/升级迁移/卸载清理）"
       }
     ],
     "menus": [
@@ -184,5 +190,10 @@
     "ctx.tools"
   ],
   "version": "1.0.0",
-  "name": "询盘"
+  "name": "询盘",
+  "lifecycle": {
+    "install": "inquiry.lifecycle",
+    "upgrade": "inquiry.lifecycle",
+    "uninstall": "inquiry.lifecycle"
+  }
 }

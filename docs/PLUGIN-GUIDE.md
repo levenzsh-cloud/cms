@@ -148,3 +148,18 @@ base 支持 string/text/number/select/boolean/color。内容模型里选
 宿主后台线程（30 秒周期）到期调用该工具，执行身份为
 `cron:{pluginId}/{id}`，能力严格等于插件获批权限（插件 ∩ 系统）。
 上次运行时间与结果记录在站点设置 `cronState`，禁用插件即停止调度。
+
+
+## 生命周期与迁移（lifecycle）
+
+```json
+"lifecycle": { "install": "my.setup", "upgrade": "my.migrate",
+               "uninstall": "my.cleanup" }
+```
+
+- `install`：插件首次注册时调用一次（初始化数据）
+- `upgrade`：manifest.version 变化时调用，参数 `{fromVersion, toVersion}`（数据迁移）
+- `uninstall`：后台删除插件前调用（清理自有数据），失败不阻断删除
+
+钩子是普通插件工具，能力严格等于插件获批权限；执行结果记录在
+站点设置 `pluginVersions`。禁用不触发 uninstall。

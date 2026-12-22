@@ -592,6 +592,7 @@ plugin_host_bin(),
 self.gateway(),
 );
 let kernel = self.kernel.clone();
+let lifecycle_manifest = manifest.clone();
 self.kernel.register_plugin(
 manifest.clone(),
 trust,
@@ -690,6 +691,55 @@ ctx.effect("sandbox-process", move || sandbox.kill_blocking());
 Ok(())
 }),
 );
+self.run_lifecycle_hooks(&lifecycle_manifest);
+}
+
+/// 生命周期：首次注册跑 install，版本变化跑 upgrade（迁移），
+/// 结果记 settings.pluginVersions；钩子能力 = 插件获批权限。
+fn run_lifecycle_hooks(&self, manifest: &Manifest) {
+let (previous, hook, kind) = {
+let db = self.db.lock().unwrap();
+let previous = db["settings"]["pluginVersions"][&manifest.id]["version"]
+    .as_str().unwrap_or("").to_string();
+if previous.is_empty() {
+    (previous, manifest.lifecycle.install.clone(), "install")
+} else if previous != manifest.version {
+    (previous, manifest.lifecycle.upgrade.clone(), "upgrade")
+} else {
+    return;
+}
+};
+let kernel = self.kernel.clone();
+let db = self.db.clone();
+let storage = self.storage.clone();
+let manifest = manifest.clone();
+std::thread::spawn(move || {
+let result = if hook.is_empty() {
+    "no-hook".to_string()
+} else {
+    let actor = cms_kernel::Actor {
+        label: format!("lifecycle:{}:{}", manifest.id, kind),
+        role: "system".into(),
+        user_caps: manifest.permissions.clone(),
+        plugin_caps: Some(manifest.permissions.clone()),
+    };
+    match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(rt) => rt.block_on(kernel.call_tool(&hook, json!({
+            "fromVersion": previous, "toVersion": manifest.version,
+        }), &actor)).map(|_| "ok".to_string()).unwrap_or_else(|e| e),
+        Err(e) => e.to_string(),
+    }
+};
+{
+    let mut guard = db.lock().unwrap();
+    guard["settings"]["pluginVersions"][&manifest.id] = json!({
+        "version": manifest.version, "lastHook": kind, "lastResult": result,
+    });
+    let snapshot = guard.clone();
+    drop(guard);
+    storage.save(&snapshot);
+}
+});
 }
 
 /// 沙箱试运行：起进程、调第一个 read 工具，验证不崩/不超时

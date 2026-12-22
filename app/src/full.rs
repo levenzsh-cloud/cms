@@ -1270,6 +1270,7 @@ fn b64url_decode(s: &str) -> Option<Vec<u8>> {
 
 /// 极简 CBOR 解码（WebAuthn attestation 需要的子集）
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 enum Cbor { Int(i64), Bytes(Vec<u8>), Text(String), Array(Vec<Cbor>),
             Map(Vec<(Cbor, Cbor)>), Bool(bool), Null }
 impl Cbor {
@@ -1599,7 +1600,11 @@ pub async fn send_mail(to: &str, subject: &str, body: &str) -> Result<(), String
     // TLS（隐式或 STARTTLS）
     let mut roots = tokio_rustls::rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let client_config = tokio_rustls::rustls::ClientConfig::builder()
+    #[allow(deprecated)] // ring provider：SMTP TLS 足够，避免引入 aws-lc 构建依赖
+    let client_config = tokio_rustls::rustls::ClientConfig::builder_with_provider(
+            std::sync::Arc::new(tokio_rustls::rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
         .with_root_certificates(roots)
         .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client_config));
@@ -5559,6 +5564,31 @@ async fn ai_plugin_api(
         }
         ("DELETE", [id]) => {
             if let Err(r) = auth.require("plugin:manage") { return r; }
+            // 卸载钩子：删除前调用（清理插件自有数据），失败不阻断删除
+            {
+                let record = {
+                    let db = cms.db.lock().unwrap();
+                    db["generatedPlugins"].as_array().cloned().unwrap_or_default()
+                        .into_iter().find(|p| p["id"] == *id)
+                };
+                if let Some(record) = record {
+                    let hook = record["manifest"]["lifecycle"]["uninstall"]
+                        .as_str().unwrap_or("").to_string();
+                    if !hook.is_empty() {
+                        let perms: Vec<String> = record["manifest"]["permissions"]
+                            .as_array().cloned().unwrap_or_default().iter()
+                            .filter_map(|c| c.as_str().map(|x| x.to_string()))
+                            .collect();
+                        let actor = cms_kernel::Actor {
+                            label: format!("lifecycle:{id}:uninstall"),
+                            role: "system".into(),
+                            user_caps: perms.clone(),
+                            plugin_caps: Some(perms),
+                        };
+                        let _ = cms.kernel.call_tool(&hook, json!({}), &actor).await;
+                    }
+                }
+            }
             cms.kernel.remove_plugin(id);
             {
                 let mut db = cms.db.lock().unwrap();

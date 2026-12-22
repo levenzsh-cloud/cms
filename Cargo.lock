@@ -596,7 +596,6 @@ name = "cms-plugin-host"
 version = "0.1.0"
 dependencies = [
  "lumen",
- "serde",
  "serde_json",
 ]
 

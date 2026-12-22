@@ -94,6 +94,19 @@ pub struct Manifest {
     pub permissions: Vec<String>,
     #[serde(default)]
     pub contributes: Contributes,
+    /// 生命周期钩子工具：install（首次）/ upgrade（版本变化）/ uninstall（删除前）
+    #[serde(default)]
+    pub lifecycle: Lifecycle,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Lifecycle {
+    #[serde(default)]
+    pub install: String,
+    #[serde(default)]
+    pub upgrade: String,
+    #[serde(default)]
+    pub uninstall: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
