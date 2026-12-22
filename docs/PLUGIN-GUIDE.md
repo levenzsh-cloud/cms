@@ -123,3 +123,16 @@ manifest 同样可以声明菜单和路由，走静态检查 → 沙箱试运行
   值存插件 KV，插件里 `ctx.kv.get('settings')` 读取。保存时只接受 schema 声明字段并做类型校验。
 - **小部件**：`contributes.widgets = [{id,title,page,order}]`，page 指向本插件 Schema 页，
   Dashboard 自动渲染为卡片。禁用插件时菜单/子菜单/设置/小部件一并撤销（effect 账本）。
+
+## 内容区块与字段类型
+
+`contributes.blocks`：编辑器正文区出现「+ 区块名」按钮，插入
+`<!--cms-block:{pluginId}/{blockId} {json}-->` 占位；前台渲染时按
+`template`（minijinja，自动转义）展开。字段声明 `{key,label,type,default}`，
+type 支持 string/text/number。
+
+`contributes.field_types`：自定义字段类型，`{id,label,base,options?,instruction}`，
+base 支持 string/text/number/select/boolean/color。内容模型里选
+`{pluginId}/{id}` 即可使用，编辑器按 base 渲染（color 带取色器）。
+
+示例见 `plugins/cta-blocks/`（询盘 CTA、价格卡、品牌色、WhatsApp 号码）。

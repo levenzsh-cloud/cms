@@ -96,6 +96,8 @@ storage.save(&snapshot);
 cms.register_bundles();
 cms.load_sandbox_plugins();
 cms.restore_generated_plugins();
+cms.restore_mcp_servers();
+cms.sync_plugin_blocks();
 cms
 }
 
@@ -627,6 +629,12 @@ kernel.audit("kernel", "route.reject",
 if let Some(schema) = &manifest.contributes.settings {
 ctx.register_settings(schema.clone());
 }
+for block in &manifest.contributes.blocks {
+ctx.register_block(block.clone());
+}
+for ft in &manifest.contributes.field_types {
+ctx.register_field_type(ft.clone());
+}
 for widget in &manifest.contributes.widgets {
 if valid_pages.contains(&widget.page) {
 ctx.register_widget(widget.clone());
@@ -799,4 +807,207 @@ risk: t["risk"].as_str().unwrap_or("read").to_string(),
 )
 })
 .collect()
+}
+
+/* ---- MCP Client：接外部 MCP 服务器，工具进注册表 ---- */
+
+pub fn mcp_url_allowed(url: &str) -> Result<(), String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("MCP 服务器 URL 必须以 http(s):// 开头".into());
+    }
+    if std::env::var("CMS_ALLOW_PRIVATE_MCP").is_ok() {
+        return Ok(());
+    }
+    let host = url.split("://").nth(1).unwrap_or("")
+        .split('/').next().unwrap_or("")
+        .rsplit('@').next().unwrap_or("")
+        .split(':').next().unwrap_or("");
+    let private = host == "localhost"
+        || host.starts_with("127.") || host.starts_with("10.")
+        || host.starts_with("192.168.") || host.starts_with("169.254.")
+        || host == "::1"
+        || (host.starts_with("172.")
+            && host.split('.').nth(1).and_then(|n| n.parse::<u32>().ok())
+                .map(|n| (16..=31).contains(&n)).unwrap_or(false));
+    if private {
+        return Err("拒绝连接内网地址的 MCP 服务器（本地开发可设 CMS_ALLOW_PRIVATE_MCP=1）".into());
+    }
+    Ok(())
+}
+
+pub async fn mcp_rpc(url: &str, token: &str, method: &str, params: Json)
+    -> Result<Json, String>
+{
+    mcp_url_allowed(url)?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build().map_err(|e| e.to_string())?;
+    let mut req = client.post(url)
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}));
+    if !token.is_empty() {
+        req = req.bearer_auth(token);
+    }
+    let resp = req.send().await.map_err(|e| format!("MCP 连接失败：{e}"))?;
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    // 兼容纯 JSON 与 SSE 两种响应
+    let payload: Json = serde_json::from_str(&text).unwrap_or_else(|_| {
+        for line in text.lines() {
+            if let Some(data) = line.strip_prefix("data:") {
+                if let Ok(v) = serde_json::from_str(data.trim()) {
+                    return v;
+                }
+            }
+        }
+        json!({})
+    });
+    if let Some(err) = payload.get("error") {
+        return Err(format!("MCP 错误：{err}"));
+    }
+    Ok(payload["result"].clone())
+}
+
+pub async fn mcp_discover(url: &str, token: &str) -> Result<Vec<Json>, String> {
+    let _ = mcp_rpc(url, token, "initialize", json!({
+        "protocolVersion": "2025-03-26",
+        "capabilities": {},
+        "clientInfo": {"name": "lumen-cms", "version": "0.2.0"},
+    })).await?;
+    let result = mcp_rpc(url, token, "tools/list", json!({})).await?;
+    Ok(result["tools"].as_array().cloned().unwrap_or_default())
+}
+
+impl Cms {
+    /// 把外部 MCP 服务器的工具注册进工具表（以插件形态，禁用即移除）
+    pub fn register_mcp_server(&self, server: &Json, tools: Vec<Json>) {
+        let slug = server["slug"].as_str().unwrap_or("ext").to_string();
+        let plugin_id = format!("mcp.{slug}");
+        self.kernel.remove_plugin(&plugin_id);
+        let manifest = Manifest {
+            id: plugin_id,
+            name: server["name"].as_str().unwrap_or("外部 MCP").to_string(),
+            description: format!("外部 MCP 服务器：{}",
+                server["url"].as_str().unwrap_or("")),
+            version: "1.0.0".into(),
+            ..Default::default()
+        };
+        let url = server["url"].as_str().unwrap_or("").to_string();
+        let token = server["token"].as_str().unwrap_or("").to_string();
+        let tools = Arc::new(tools);
+        self.kernel.register_plugin(manifest, "external-mcp",
+            Arc::new(move |ctx: &mut PluginCtx| {
+                for tool in tools.iter() {
+                    let raw_name = tool["name"].as_str().unwrap_or("").to_string();
+                    if raw_name.is_empty() { continue; }
+                    let desc = tool["description"].as_str().unwrap_or("").to_string();
+                    let (url, token, slug) = (url.clone(), token.clone(), slug.clone());
+                    ctx.register_tool(
+                        &format!("ext.{slug}.{raw_name}"),
+                        "write", "ai:generate",
+                        &format!("[外部 MCP] {desc}"),
+                        Arc::new(move |params, _actor| {
+                            let (url, token, raw_name) =
+                                (url.clone(), token.clone(), raw_name.clone());
+                            Box::pin(async move {
+                                let result = mcp_rpc(&url, &token, "tools/call",
+                                    json!({"name": raw_name, "arguments": params})).await
+                                    .map_err(|e| e)?;
+                                Ok(result)
+                            })
+                        }));
+                }
+                Ok(())
+            }));
+    }
+
+    pub fn sync_plugin_blocks(&self) {
+        let blocks = self.kernel.blocks();
+        let mut db = self.db.lock().unwrap();
+        if db["settings"].is_null() { db["settings"] = json!({}); }
+        db["settings"]["pluginBlocks"] = json!(blocks);
+    }
+
+    fn restore_mcp_servers(&self) {
+        let servers: Vec<Json> = {
+            let db = self.db.lock().unwrap();
+            db["mcpServers"].as_array().cloned().unwrap_or_default()
+                .into_iter().filter(|s| s["enabled"].as_bool().unwrap_or(true))
+                .collect()
+        };
+        if servers.is_empty() { return; }
+        let cms = self.kernel.clone();
+        let db = self.db.clone();
+        // 启动时异步重连，不阻塞服务
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all().build().unwrap();
+            for server in servers {
+                let url = server["url"].as_str().unwrap_or("").to_string();
+                let token = server["token"].as_str().unwrap_or("").to_string();
+                match rt.block_on(mcp_discover(&url, &token)) {
+                    Ok(tools) => {
+                        // 复用 register 逻辑需要 Cms 引用，这里直接操作 kernel
+                        let slug = server["slug"].as_str().unwrap_or("ext").to_string();
+                        let manifest = Manifest {
+                            id: format!("mcp.{slug}"),
+                            name: server["name"].as_str().unwrap_or("外部 MCP").to_string(),
+                            version: "1.0.0".into(),
+                            ..Default::default()
+                        };
+                        cms.remove_plugin(&manifest.id);
+                        let tool_count = tools.len();
+                        let (url2, token2) = (url.clone(), token.clone());
+                        let tools = Arc::new(tools);
+                        cms.register_plugin(manifest, "external-mcp",
+                            Arc::new(move |ctx: &mut PluginCtx| {
+                                for tool in tools.iter() {
+                                    let raw_name = tool["name"].as_str()
+                                        .unwrap_or("").to_string();
+                                    if raw_name.is_empty() { continue; }
+                                    let desc = tool["description"].as_str()
+                                        .unwrap_or("").to_string();
+                                    let (url, token, slug) = (url2.clone(),
+                                        token2.clone(), slug.clone());
+                                    ctx.register_tool(
+                                        &format!("ext.{slug}.{raw_name}"),
+                                        "write", "ai:generate",
+                                        &format!("[外部 MCP] {desc}"),
+                                        Arc::new(move |params, _actor| {
+                                            let (url, token, raw_name) = (url.clone(),
+                                                token.clone(), raw_name.clone());
+                                            Box::pin(async move {
+                                                mcp_rpc(&url, &token, "tools/call",
+                                                    json!({"name": raw_name,
+                                                           "arguments": params})).await
+                                            })
+                                        }));
+                                }
+                                Ok(())
+                            }));
+                        let mut guard = db.lock().unwrap();
+                        if let Some(s) = guard["mcpServers"].as_array_mut()
+                            .and_then(|a| a.iter_mut()
+                                .find(|x| x["slug"] == server["slug"]))
+                        {
+                            s["status"] = json!("connected");
+                            s["toolCount"] = json!(tool_count);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[cms] MCP 服务器重连失败 {}：{e}",
+                            server["name"].as_str().unwrap_or(""));
+                        let mut guard = db.lock().unwrap();
+                        if let Some(s) = guard["mcpServers"].as_array_mut()
+                            .and_then(|a| a.iter_mut()
+                                .find(|x| x["slug"] == server["slug"]))
+                        {
+                            s["status"] = json!("error");
+                            s["error"] = json!(e);
+                        }
+                    }
+                }
+            }
+        });
+    }
 }

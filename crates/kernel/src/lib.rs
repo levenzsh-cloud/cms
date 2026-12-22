@@ -117,6 +117,37 @@ pub struct Contributes {
     /// Dashboard 小部件：{id,title,page}，page 指向本插件 Schema 页
     #[serde(default)]
     pub widgets: Vec<WidgetContrib>,
+    /// 内容区块：编辑器插入，前台按 template 渲染
+    #[serde(default)]
+    pub blocks: Vec<BlockContrib>,
+    /// 自定义字段类型：基于内置 base 类型
+    #[serde(default)]
+    pub field_types: Vec<FieldTypeContrib>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BlockContrib {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    /// [{key,label,type,default}] type: string|text|number|boolean
+    #[serde(default)]
+    pub fields: Vec<Json>,
+    /// minijinja 模板，变量为字段值（自动转义）
+    pub template: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FieldTypeContrib {
+    pub id: String,
+    pub label: String,
+    /// string | text | number | select | boolean | color
+    pub base: String,
+    #[serde(default)]
+    pub options: Vec<Json>,
+    #[serde(default)]
+    pub instruction: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -230,6 +261,8 @@ struct State {
     routes: HashMap<String, (String, RouteContrib)>, // "plugin/path" -> (owner, route)
     settings: HashMap<String, Json>, // plugin -> settings schema
     widgets: HashMap<String, (String, WidgetContrib)>, // "plugin/widget" -> (owner, widget)
+    blocks: HashMap<String, (String, BlockContrib)>,
+    field_types: HashMap<String, (String, FieldTypeContrib)>,
     audit: Vec<Json>,
 }
 
@@ -248,6 +281,8 @@ pub struct PluginCtx {
     routes: Vec<(String, RouteContrib)>,
     settings_schema: Option<Json>,
     widgets: Vec<(String, WidgetContrib)>,
+    blocks: Vec<(String, BlockContrib)>,
+    field_types: Vec<(String, FieldTypeContrib)>,
     listeners: Vec<(String, EventListener)>,
     event_defs: Vec<(String, String)>,
     kernel: Arc<Kernel>,
@@ -290,6 +325,12 @@ impl PluginCtx {
     }
     pub fn register_widget(&mut self, widget: WidgetContrib) {
         self.widgets.push((format!("{}/{}", self.plugin_id, widget.id), widget));
+    }
+    pub fn register_block(&mut self, block: BlockContrib) {
+        self.blocks.push((format!("{}/{}", self.plugin_id, block.id), block));
+    }
+    pub fn register_field_type(&mut self, ft: FieldTypeContrib) {
+        self.field_types.push((format!("{}/{}", self.plugin_id, ft.id), ft));
     }
     pub fn register_route(&mut self, route: RouteContrib) {
         let path = route.path.trim_start_matches('/').to_string();
@@ -395,6 +436,8 @@ impl Kernel {
             routes: Vec::new(),
             settings_schema: None,
             widgets: Vec::new(),
+            blocks: Vec::new(),
+            field_types: Vec::new(),
             listeners: Vec::new(),
             event_defs: Vec::new(),
             kernel: self.clone(),
@@ -457,6 +500,20 @@ impl Kernel {
                         dispose: Box::new(|| {}),
                     });
                     st.widgets.insert(key, (id.to_string(), widget));
+                }
+                for (key, block) in ctx.blocks {
+                    effects.push(Effect {
+                        label: format!("block:{key}"),
+                        dispose: Box::new(|| {}),
+                    });
+                    st.blocks.insert(key, (id.to_string(), block));
+                }
+                for (key, ft) in ctx.field_types {
+                    effects.push(Effect {
+                        label: format!("field_type:{key}"),
+                        dispose: Box::new(|| {}),
+                    });
+                    st.field_types.insert(key, (id.to_string(), ft));
                 }
                 for (event, listener) in ctx.listeners {
                     effects.push(Effect {
@@ -527,6 +584,8 @@ impl Kernel {
             st.routes.retain(|_, (owner, _)| owner != id);
             st.settings.remove(id);
             st.widgets.retain(|_, (owner, _)| owner != id);
+            st.blocks.retain(|_, (owner, _)| owner != id);
+            st.field_types.retain(|_, (owner, _)| owner != id);
             for ev in st.events.values_mut() {
                 ev.listeners.retain(|(owner, _)| owner != id);
             }
@@ -760,6 +819,27 @@ impl Kernel {
         let st = self.state.lock().unwrap();
         self.widgets_locked(&st)
     }
+    fn blocks_locked(&self, st: &State) -> Vec<Json> {
+        st.blocks.iter().map(|(key, (owner, b))| json!({
+            "key": key, "plugin": owner, "id": b.id, "label": b.label,
+            "description": b.description, "fields": b.fields,
+            "template": b.template,
+        })).collect()
+    }
+    pub fn blocks(&self) -> Vec<Json> {
+        let st = self.state.lock().unwrap();
+        self.blocks_locked(&st)
+    }
+    fn field_types_locked(&self, st: &State) -> Vec<Json> {
+        st.field_types.iter().map(|(key, (owner, f))| json!({
+            "key": key, "plugin": owner, "id": f.id, "label": f.label,
+            "base": f.base, "options": f.options, "instruction": f.instruction,
+        })).collect()
+    }
+    pub fn field_types(&self) -> Vec<Json> {
+        let st = self.state.lock().unwrap();
+        self.field_types_locked(&st)
+    }
 
     /// 组装树导出（等价 dsh --dump-config）
     pub fn dump_composition(&self) -> Json {
@@ -780,6 +860,8 @@ impl Kernel {
             "menus": self.menus_locked(&st),
             "pluginSettings": st.settings.keys().collect::<Vec<_>>(),
             "widgets": self.widgets_locked(&st),
+            "blocks": self.blocks_locked(&st),
+            "fieldTypes": self.field_types_locked(&st),
             "routes": st.routes.iter().map(|(key, (owner, r))| json!({
                 "key": key, "plugin": owner, "path": format!("/p/{key}"),
                 "method": r.method, "tool": r.tool, "public": r.public,

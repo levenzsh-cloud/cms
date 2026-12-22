@@ -67,7 +67,45 @@ fn published(db: &Json, site_slug: &str, ty: &str, locale: &str, default_locale:
     all.into_iter().filter(|e| e["locale"] == default_locale).collect()
 }
 
-fn entry_view(e: &Json, locale_prefix: &str) -> Json {
+/// 渲染插件区块占位：<!--cms-block:{key} {json}-->
+pub fn render_blocks(db: &Json, html: &str) -> String {
+    let blocks = db["settings"]["pluginBlocks"].as_array().cloned().unwrap_or_default();
+    if blocks.is_empty() || !html.contains("cms-block:") {
+        return html.to_string();
+    }
+    let mut out = String::new();
+    let mut rest = html;
+    while let Some(start) = rest.find("<!--cms-block:") {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start + 14..];
+        let Some(end) = tail.find("-->") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let spec = tail[..end].trim();
+        let (key, attrs_json) = match spec.split_once(' ') {
+            Some((k, a)) => (k, a),
+            None => (spec, "{}"),
+        };
+        let attrs: Json = serde_json::from_str(attrs_json).unwrap_or(json!({}));
+        if let Some(block) = blocks.iter().find(|b| b["key"] == key) {
+            let template = block["template"].as_str().unwrap_or("");
+            let mut env = minijinja::Environment::new();
+            env.set_auto_escape_callback(|_| minijinja::AutoEscape::Html);
+            match env.template_from_str(template)
+                .and_then(|t| t.render(minijinja::Value::from_serialize(&attrs)))
+            {
+                Ok(rendered) => out.push_str(&rendered),
+                Err(_) => out.push_str("<!-- 区块渲染失败 -->"),
+            }
+        }
+        rest = &tail[end + 3..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn entry_view(db: &Json, e: &Json, locale_prefix: &str) -> Json {
     let d = if e["publishedData"].is_object() { &e["publishedData"] } else { &e["draftData"] };
     let body = d["body"].as_str().unwrap_or("");
     let excerpt = d["excerpt"].as_str().map(|s| s.to_string())
@@ -77,7 +115,7 @@ fn entry_view(e: &Json, locale_prefix: &str) -> Json {
         "typeLabel": if e["postType"] == "product" { "Products" } else { "Articles" },
         "title": d["title"].as_str().unwrap_or("Untitled"),
         "excerpt": excerpt,
-        "bodyHtml": if body.contains('<') { body.to_string() } else { format!("<p>{}</p>", escape_html(body)) },
+        "bodyHtml": render_blocks(db, &if body.contains('<') { body.to_string() } else { format!("<p>{}</p>", escape_html(body)) }),
         "image": d["image"].as_str().or_else(|| d["cover"].as_str()).unwrap_or(""),
         "sku": d["sku"].as_str().unwrap_or(""),
         "stock": d["stock"],
@@ -180,8 +218,19 @@ fn render_uncached(db: &Json, path: &str) -> (u16, String) {
         json!({"locale": l, "url": format!("{base_url}{p}{suffix}")})
     }).collect();
 
+    // 首页区块构建器：settings.homeSections [{block, attrs}] -> 渲染 HTML
+    let home_sections_html = {
+        let sections = settings["homeSections"].as_array().cloned().unwrap_or_default();
+        let placeholders: Vec<String> = sections.iter().map(|sec| {
+            format!("<!--cms-block:{} {}-->",
+                sec["block"].as_str().unwrap_or(""),
+                sec["attrs"].to_string())
+        }).collect();
+        render_blocks(db, &placeholders.join("\n"))
+    };
     let mut ctx = json!({
         "site": site, "settings": settings, "locale": locale,
+        "homeSectionsHtml": home_sections_html,
         "locales": locale_links, "localePrefix": prefix, "homeUrl": home_url,
         "year": 2026,
     });
@@ -189,9 +238,9 @@ fn render_uncached(db: &Json, path: &str) -> (u16, String) {
     let (template, status, title, description, og_type, json_ld) = match rest {
         [] => {
             let products: Vec<Json> = published(db, site_slug, "product", &locale, &default_locale)
-                .iter().map(|e| entry_view(e, &prefix)).collect();
+                .iter().map(|e| entry_view(db, e, &prefix)).collect();
             let articles: Vec<Json> = published(db, site_slug, "article", &locale, &default_locale)
-                .iter().take(6).map(|e| entry_view(e, &prefix)).collect();
+                .iter().take(6).map(|e| entry_view(db, e, &prefix)).collect();
             ctx["products"] = json!(products);
             ctx["articles"] = json!(articles);
             ("home.html", 200,
@@ -204,7 +253,7 @@ fn render_uncached(db: &Json, path: &str) -> (u16, String) {
         }
         [ty] if *ty == "product" || *ty == "article" => {
             let entries: Vec<Json> = published(db, site_slug, ty, &locale, &default_locale)
-                .iter().map(|e| entry_view(e, &prefix)).collect();
+                .iter().map(|e| entry_view(db, e, &prefix)).collect();
             let heading = if *ty == "product" { "Products" } else { "Articles" };
             ctx["entries"] = json!(entries);
             ctx["heading"] = json!(heading);
@@ -217,10 +266,10 @@ fn render_uncached(db: &Json, path: &str) -> (u16, String) {
                 .into_iter().find(|e| e["slug"] == *slug);
             match found {
                 Some(e) => {
-                    let view = entry_view(&e, &prefix);
+                    let view = entry_view(db, &e, &prefix);
                     let related: Vec<Json> = published(db, site_slug, ty, &locale, &default_locale)
                         .iter().filter(|r| r["slug"] != *slug).take(3)
-                        .map(|r| entry_view(r, &prefix)).collect();
+                        .map(|r| entry_view(db, r, &prefix)).collect();
                     ctx["entry"] = view.clone();
                     ctx["related"] = json!(related);
                     let is_product = *ty == "product";
@@ -331,7 +380,7 @@ pub fn render_markdown(db: &Json, path: &str) -> Option<String> {
     let [ty, slug] = rest else { return None };
     let e = published(db, site_slug, ty, &locale, &default_locale)
         .into_iter().find(|e| e["slug"] == *slug)?;
-    let view = entry_view(&e, "");
+    let view = entry_view(db, &e, "");
     let seo = &view["data"]["seo"];
     let mut md = format!("# {}\n\n", view["title"].as_str().unwrap_or(""));
     if let Some(d) = seo["description"].as_str().filter(|d| !d.is_empty()) {

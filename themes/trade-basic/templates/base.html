@@ -16,6 +16,33 @@
 <link rel="stylesheet" href="/theme-assets/style.css">
 <style>:root{--brand:{{ settings.primaryColor }}}</style>
 <script type="application/ld+json">{{ seo.jsonLd | safe }}</script>
+
+{% if settings.ga4Id or settings.gtmId or settings.metaPixelId %}
+<script>
+window.dataLayer = window.dataLayer || [];
+function gtag(){dataLayer.push(arguments);}
+// Consent Mode v2：默认拒绝，同意后更新
+gtag('consent', 'default', {ad_storage:'denied', analytics_storage:'denied',
+  ad_user_data:'denied', ad_personalization:'denied', wait_for_update: 500});
+</script>
+{% endif %}
+{% if settings.ga4Id %}<script async src="https://www.googletagmanager.com/gtag/js?id={{ settings.ga4Id }}"></script>
+<script>gtag('js', new Date()); gtag('config', '{{ settings.ga4Id }}');</script>{% endif %}
+{% if settings.gtmId %}<script>(function(w,d,s,l,i){w[l]=w[l]||[];w[l].push({'gtm.start':
+new Date().getTime(),event:'gtm.js'});var f=d.getElementsByTagName(s)[0],
+j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
+'https://www.googletagmanager.com/gtm.js?id='+i+dl;f.parentNode.insertBefore(j,f);
+})(window,document,'script','dataLayer','{{ settings.gtmId }}');</script>{% endif %}
+{% if settings.metaPixelId %}<script>
+!function(f,b,e,v,n,t,s){if(f.fbq)return;n=f.fbq=function(){n.callMethod?
+n.callMethod.apply(n,arguments):n.queue.push(arguments)};if(!f._fbq)f._fbq=n;
+n.push=n;n.loaded=!0;n.version='2.0';n.queue=[];t=b.createElement(e);t.async=!0;
+t.src=v;s=b.getElementsByTagName(e)[0];s.parentNode.insertBefore(t,s)}(window,
+document,'script','https://connect.facebook.net/en_US/fbevents.js');
+fbq('consent', 'revoke');
+fbq('init', '{{ settings.metaPixelId }}');
+fbq('track', 'PageView');
+</script>{% endif %}
 </head>
 <body>
 <header class="site-header">
@@ -87,7 +114,7 @@
     const payload = JSON.stringify({ event, path: location.pathname,
       locale: document.documentElement.lang, referrer: document.referrer || '',
       utm, visitor, session });
-    if (navigator.sendBeacon) navigator.sendBeacon('/collect', new Blob([payload], {type: 'application/json'}));
+    if (window.__cmsConsent !== false && navigator.sendBeacon) navigator.sendBeacon('/collect', new Blob([payload], {type: 'application/json'}));
     else fetch('/collect', { method: 'POST', headers: {'content-type':'application/json'}, body: payload, keepalive: true }).catch(() => {});
   };
   send('pageview');
@@ -108,5 +135,37 @@ document.getElementById('inquiry-form').addEventListener('submit', async (e) => 
   } catch { msg.hidden = false; msg.textContent = 'Network error, please try again.'; }
 });
 </script>
+
+{% if settings.cookieConsent %}
+<div id="cookie-consent" hidden style="position:fixed;left:16px;right:16px;bottom:16px;z-index:9999;background:#0f172a;color:#fff;border-radius:14px;padding:16px 20px;display:flex;gap:16px;align-items:center;justify-content:space-between;box-shadow:0 12px 32px rgba(0,0,0,.25);font-size:14px">
+  <span>We use cookies to analyze traffic and improve your experience. 拒绝后仅保留必要功能。</span>
+  <span style="display:flex;gap:8px;flex-shrink:0">
+    <button id="cc-decline" style="background:transparent;color:#fff;border:1px solid #475569;padding:8px 16px;border-radius:999px;cursor:pointer">Decline</button>
+    <button id="cc-accept" style="background:#4f46e5;color:#fff;border:0;padding:8px 20px;border-radius:999px;cursor:pointer;font-weight:600">Accept</button>
+  </span>
+</div>
+<script>
+(function(){
+  var KEY='cms-consent';
+  var saved=null; try{ saved=localStorage.getItem(KEY); }catch(e){}
+  function apply(granted){
+    if(window.gtag) gtag('consent','update',{
+      ad_storage: granted?'granted':'denied',
+      analytics_storage: granted?'granted':'denied',
+      ad_user_data: granted?'granted':'denied',
+      ad_personalization: granted?'granted':'denied'});
+    if(window.fbq) fbq('consent', granted?'grant':'revoke');
+    window.__cmsConsent = granted;
+  }
+  if(saved==='granted'||saved==='denied'){ apply(saved==='granted'); return; }
+  var bar=document.getElementById('cookie-consent');
+  bar.hidden=false;
+  document.getElementById('cc-accept').onclick=function(){
+    try{localStorage.setItem(KEY,'granted');}catch(e){} apply(true); bar.hidden=true; };
+  document.getElementById('cc-decline').onclick=function(){
+    try{localStorage.setItem(KEY,'denied');}catch(e){} apply(false); bar.hidden=true; };
+})();
+</script>
+{% endif %}
 </body>
 </html>

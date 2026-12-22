@@ -7,7 +7,7 @@ import {
 import {
     Activity, BarChart3, Bell, Blocks, Bot, Calendar, FileText, Gauge, Globe, Image as ImageIcon,
     Inbox, KeyRound, Layers, LogOut, Mail, MessageSquare, Moon, Palette, Puzzle, Rss, Search,
-    Settings as SettingsIcon, BookOpen, ClipboardCheck, ShoppingCart, Sparkles, Store, Sun, UserRound, Users,
+    Settings as SettingsIcon, BookOpen, ClipboardCheck, Plug, ShoppingCart, Sparkles, Store, Sun, UserRound, Users,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
@@ -237,6 +237,8 @@ function RichText({ value, onChange }: Json) {
 /* Yjs 实时协作编辑：CRDT 文档经 HTTP 中继同步（800ms 轮询），含在线 presence */
 function CollabText({ entryId, fieldKey, value, onChange }: Json) {
     const [presence, setPresence] = useState<Json[]>([]);
+    const [blocks, setBlocks] = useState<Json[]>([]);
+    useEffect(() => { loadComposition().then((c) => setBlocks(c.blocks || [])); }, []);
     const [text, setText] = useState(value || '');
     const stateRef = useRef<Json>(null);
     useEffect(() => {
@@ -327,6 +329,19 @@ function CollabText({ entryId, fieldKey, value, onChange }: Json) {
                     style={{ background: p.color }}>{p.name}</span>
             ))}
             {!presence.length && <span>暂无其他编辑者</span>}
+            {blocks.length > 0 && <span className="ml-auto flex items-center gap-1">
+                {blocks.map((b: Json) => (
+                    <Btn key={b.key} onClick={() => {
+                        const attrs: Json = {};
+                        for (const f of b.fields || []) {
+                            const v = prompt(`${b.label} · ${f.label}`, f.default || '');
+                            if (v === null) return;
+                            attrs[f.key] = f.type === 'number' ? Number(v) : v;
+                        }
+                        edit(`${text}\n<!--cms-block:${b.key} ${JSON.stringify(attrs)}-->\n`);
+                    }}>+ {b.label}</Btn>
+                ))}
+            </span>}
         </div>
         <TextArea rows={10} value={text} onChange={(e: Json) => edit(e.target.value)}
             placeholder="多人同时编辑这里，修改实时合并…" />
@@ -353,6 +368,34 @@ function FieldEditor({ field, value, onChange, components, postType, entryId }: 
             {field.instruction && <p className="mt-1 text-xs text-muted-foreground">AI 指引：{field.instruction}</p>}
         </div>
     );
+    const [pluginType, setPluginType] = useState<Json>(null);
+    useEffect(() => {
+        if (ty && ty.includes('/')) {
+            loadComposition().then((c) => setPluginType(
+                (c.fieldTypes || []).find((t: Json) => t.key === ty) || null));
+        }
+    }, [ty]);
+    if (ty && ty.includes('/')) {
+        const base = pluginType?.base || 'string';
+        if (base === 'color') return wrap(
+            <div className="flex items-center gap-2">
+                <input type="color" aria-label={field.label} className="h-9 w-14 cursor-pointer rounded border"
+                    value={value || '#4f46e5'} onChange={(e) => onChange(e.target.value)} />
+                <TextInput className="max-w-36" value={value || ''}
+                    onChange={(e) => onChange(e.target.value)} />
+            </div>);
+        if (base === 'number') return wrap(<TextInput type="number" value={value ?? ''}
+            onChange={(e) => onChange(e.target.value === '' ? null : Number(e.target.value))} />);
+        if (base === 'text') return wrap(<TextArea rows={3} value={value || ''}
+            onChange={(e) => onChange(e.target.value)} />);
+        if (base === 'boolean') return wrap(<label className="flex items-center gap-2 text-sm">
+            <SwitchToggle checked={!!value} onChange={(checked: boolean) => onChange(checked)} ariaLabel="是" /> 是</label>);
+        if (base === 'select') return wrap(<SelectBox ariaLabel={field.label || field.key}
+            placeholder="（未选）" value={value || ''} onChange={(v: string) => onChange(v)}
+            options={(pluginType?.options || []).map((o: Json) =>
+                typeof o === 'string' ? { value: o, label: o } : o)} />);
+        return wrap(<TextInput value={value || ''} onChange={(e) => onChange(e.target.value)} />);
+    }
     switch (ty) {
         case 'text': return wrap(<TextArea rows={3} value={value || ''} onChange={(e) => onChange(e.target.value)} />);
         case 'rich_html': return wrap(entryId
@@ -877,10 +920,20 @@ function MediaLibrary({ notify }: Json) {
     </div>;
 }
 
+let compositionCache: Json = null;
+async function loadComposition() {
+    if (!compositionCache) {
+        try { compositionCache = await (await fetch('/api/composition')).json(); } catch { compositionCache = {}; }
+    }
+    return compositionCache;
+}
+
 const FIELD_TYPES = ['string', 'text', 'slug', 'rich_html', 'number', 'boolean', 'date', 'datetime',
     'time', 'url', 'select', 'reference', 'image', 'audio', 'video', 'file', 'object', 'list', 'json'];
 
 function FieldsBuilder({ fields, setFields }: Json) {
+    const [pluginTypes, setPluginTypes] = useState<Json[]>([]);
+    useEffect(() => { loadComposition().then((c) => setPluginTypes(c.fieldTypes || [])); }, []);
     const update = (i: number, patch: Json) => {
         const next = [...fields]; next[i] = { ...next[i], ...patch }; setFields(next);
     };
@@ -901,7 +954,8 @@ function FieldsBuilder({ fields, setFields }: Json) {
                         onChange={(e) => update(i, { label: e.target.value })} />
                     <SelectBox ariaLabel="字段类型" className="max-w-36" value={f.type}
                         onChange={(v: string) => update(i, { type: v })}
-                        options={FIELD_TYPES.map((t) => ({ value: t, label: t }))} />
+                        options={[...FIELD_TYPES.map((t) => ({ value: t, label: t })),
+                            ...pluginTypes.map((t: Json) => ({ value: t.key, label: `${t.label}（插件）` }))]} />
                     <label className="flex items-center gap-1 text-sm"><Check ariaLabel="必填" checked={!!f.required} onChange={(checked: boolean) => update(i, { required: checked })} />必填</label>
                     <label className="flex items-center gap-1 text-sm"><Check ariaLabel="AI 可写" checked={f.aiWritable !== false} onChange={(checked: boolean) => update(i, { aiWritable: checked })} />AI 可写</label>
                     <label className="flex items-center gap-1 text-sm"><Check ariaLabel="唯一" checked={!!f.unique} onChange={(checked: boolean) => update(i, { unique: checked })} />唯一</label>
@@ -1630,7 +1684,12 @@ function Appearance({ notify }: Json) {
                 {schema.map((f: Json) => (
                     <div key={f.key} className={f.type === 'text' ? 'md:col-span-2' : ''}>
                         <label className={label}>{f.label}</label>
-                        {f.type === 'text'
+                        {f.type === 'boolean'
+                            ? <label className="flex items-center gap-2 text-sm">
+                                <SwitchToggle checked={form[f.key] !== false}
+                                    onChange={(checked: boolean) => setForm({ ...form, [f.key]: checked })}
+                                    ariaLabel={f.label} /> 启用</label>
+                            : f.type === 'text'
                             ? <TextArea rows={2} value={form[f.key] || ''}
                                 onChange={(e) => setForm({ ...form, [f.key]: e.target.value })} />
                             : f.type === 'color'
@@ -1650,6 +1709,78 @@ function Appearance({ notify }: Json) {
             </div>
             <Btn variant="primary" className="mt-4" disabled={saving} onClick={save}>
                 {saving ? '保存中…' : '保存主题设置'}
+            </Btn>
+        </div>
+        <HomeSectionsBuilder form={form} setForm={setForm} save={save} saving={saving} />
+    </div>;
+}
+
+function HomeSectionsBuilder({ form, setForm, save, saving }: Json) {
+    const [blocks, setBlocks] = useState<Json[]>([]);
+    useEffect(() => { loadComposition().then((c) => setBlocks(c.blocks || [])); }, []);
+    const sections: Json[] = form.homeSections || [];
+    const setSections = (next: Json[]) => setForm({ ...form, homeSections: next });
+    const move = (i: number, dir: number) => {
+        const next = [...sections];
+        const j = i + dir;
+        if (j < 0 || j >= next.length) return;
+        [next[i], next[j]] = [next[j], next[i]];
+        setSections(next);
+    };
+    const blockOf = (key: string) => blocks.find((b) => b.key === key);
+    return <div className={card}>
+        <h2 className="mb-1 font-semibold">首页区块构建器</h2>
+        <p className="mb-4 text-sm text-muted-foreground">
+            用插件区块拼首页版块（产品区与文章区之间），可排序、改文案。保存后前台即时生效。
+        </p>
+        <div className="space-y-3">
+            {sections.map((sec: Json, i: number) => {
+                const block = blockOf(sec.block);
+                return <div key={i} className="rounded-lg border border-border p-3">
+                    <div className="mb-2 flex items-center gap-2">
+                        <span className="font-medium">{block?.label || sec.block}</span>
+                        <code className="text-xs text-muted-foreground">{sec.block}</code>
+                        <span className="ml-auto flex gap-1">
+                            <Btn onClick={() => move(i, -1)}>↑</Btn>
+                            <Btn onClick={() => move(i, 1)}>↓</Btn>
+                            <Btn variant="danger" onClick={() =>
+                                setSections(sections.filter((_: Json, j: number) => j !== i))}>移除</Btn>
+                        </span>
+                    </div>
+                    <div className="grid gap-3 md:grid-cols-2">
+                        {(block?.fields || []).map((f: Json) => (
+                            <div key={f.key}>
+                                <label className={label}>{f.label}</label>
+                                {f.type === 'text'
+                                    ? <TextArea rows={2} value={sec.attrs?.[f.key] || ''}
+                                        onChange={(e: Json) => {
+                                            const next = [...sections];
+                                            next[i] = { ...sec, attrs: { ...sec.attrs, [f.key]: e.target.value } };
+                                            setSections(next);
+                                        }} />
+                                    : <TextInput value={sec.attrs?.[f.key] || ''}
+                                        onChange={(e: Json) => {
+                                            const next = [...sections];
+                                            next[i] = { ...sec, attrs: { ...sec.attrs, [f.key]: e.target.value } };
+                                            setSections(next);
+                                        }} />}
+                            </div>
+                        ))}
+                    </div>
+                </div>;
+            })}
+            {!sections.length && <div className="text-sm text-muted-foreground">尚未添加区块。</div>}
+        </div>
+        <div className="mt-4 flex flex-wrap gap-2">
+            {blocks.map((b: Json) => (
+                <Btn key={b.key} onClick={() => {
+                    const attrs: Json = {};
+                    for (const f of b.fields || []) attrs[f.key] = f.default || '';
+                    setSections([...sections, { block: b.key, attrs }]);
+                }}>+ {b.label}</Btn>
+            ))}
+            <Btn variant="primary" disabled={saving} onClick={save}>
+                {saving ? '保存中…' : '保存并发布到首页'}
             </Btn>
         </div>
     </div>;
@@ -1864,6 +1995,73 @@ function Account({ user, notify }: Json) {
         </div>
         <MfaSection user={user} notify={notify} />
         <PasskeySection notify={notify} />
+    </div>;
+}
+
+function McpServers({ notify }: Json) {
+    const [servers, setServers] = useState<Json[]>([]);
+    const [name, setName] = useState('');
+    const [url, setUrl] = useState('');
+    const [token, setToken] = useState('');
+    const load = () => api('/admin-api/v1/mcp-servers')
+        .then((d) => setServers(d.items || [])).catch(() => {});
+    useEffect(() => { load(); }, []);
+    const connect = async () => {
+        try {
+            const r = await api('/admin-api/v1/mcp-servers',
+                { method: 'POST', body: { name, url, token } });
+            notify(`已连接，发现 ${r.toolCount} 个工具`);
+            setName(''); setUrl(''); setToken(''); load();
+        } catch (e: Json) { notify(e.message); }
+    };
+    return <div className="space-y-4">
+        <div>
+            <h1 className="text-[26px] font-semibold tracking-tight">外部 MCP 服务器</h1>
+            <p className="mt-1 text-sm text-muted-foreground">
+                接入外部 MCP（Streamable HTTP）服务器，它的工具会注册进工具表
+                （ext.名称.工具），内置 AI、插件和我们的 MCP 出口都能调用。
+                调用需要 ai:generate 能力；内网地址默认拒绝。
+            </p>
+        </div>
+        <div className={card}>
+            <h2 className="mb-3 font-semibold">连接服务器</h2>
+            <div className="flex flex-wrap gap-2">
+                <TextInput className="max-w-44" placeholder="名称（如 weather）"
+                    value={name} onChange={(e: Json) => setName(e.target.value)} />
+                <TextInput className="min-w-72 flex-1" placeholder="https://example.com/mcp"
+                    value={url} onChange={(e: Json) => setUrl(e.target.value)} />
+                <TextInput className="max-w-56" placeholder="Bearer Token（可选）" type="password"
+                    value={token} onChange={(e: Json) => setToken(e.target.value)} />
+                <Btn variant="primary" onClick={connect}>连接并发现工具</Btn>
+            </div>
+        </div>
+        {servers.map((s: Json) => (
+            <div key={s.slug} className={card}>
+                <div className="flex items-center justify-between">
+                    <div>
+                        <span className="font-semibold">{s.name}</span>
+                        <span className="ml-2 text-sm text-muted-foreground">{s.url}</span>
+                        <Badge variant={s.status === 'connected' ? 'default' : 'destructive'}
+                            className="ml-2">{s.status}</Badge>
+                    </div>
+                    <Btn variant="danger" onClick={async () => {
+                        if (!confirm(`断开 ${s.name}？其工具将从注册表移除。`)) return;
+                        await api(`/admin-api/v1/mcp-servers/${s.slug}`, { method: 'DELETE' });
+                        notify('已断开'); load();
+                    }}>断开</Btn>
+                </div>
+                <div className="mt-3 space-y-1 text-sm">
+                    {(s.tools || []).map((t: Json) => (
+                        <div key={t.name}>
+                            <code className="rounded bg-muted px-1.5 py-0.5 text-xs">
+                                ext.{s.slug}.{t.name}</code>
+                            <span className="ml-2 text-muted-foreground">{t.description}</span>
+                        </div>
+                    ))}
+                </div>
+            </div>
+        ))}
+        {!servers.length && <div className="text-sm text-muted-foreground">尚未连接任何外部 MCP 服务器。</div>}
     </div>;
 }
 
@@ -2599,7 +2797,8 @@ export default function Admin(props: Json) {
                 { view: 'plugins', label: '插件', icon: Puzzle },
                 { view: 'marketplace', label: '插件市场', icon: Store },
                 { view: 'changesets', label: '变更审核', icon: ClipboardCheck },
-                { view: 'rag', label: '知识检索', icon: BookOpen }] },
+                { view: 'rag', label: '知识检索', icon: BookOpen },
+                { view: 'mcp-servers', label: '外部 MCP', icon: Plug }] },
             { label: '站点', items: [
                 { view: 'appearance', label: '外观', icon: Palette },
                 { view: 'visibility', label: 'Visibility', icon: Globe },
@@ -2686,6 +2885,7 @@ export default function Admin(props: Json) {
             case 'marketplace': return <Marketplace notify={notify} />;
             case 'changesets': return <ChangeSets notify={notify} />;
             case 'rag': return <Rag notify={notify} />;
+            case 'mcp-servers': return <McpServers notify={notify} />;
             case 'plugins': return <Plugins composition={composition} role={role} notify={notify}
                 refreshComposition={refreshComposition} />;
             case 'ai': return <AiGenerate role={role} notify={notify} />;

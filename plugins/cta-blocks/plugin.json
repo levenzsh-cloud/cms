@@ -1,0 +1,50 @@
+{
+  "id": "acme.cta-blocks",
+  "name": "CTA 区块与字段",
+  "description": "演示插件区块（询盘 CTA、价格卡）与自定义字段类型（品牌色、WhatsApp 号码）",
+  "version": "1.0.0",
+  "entry": "index.js",
+  "provides": [],
+  "requires": [],
+  "permissions": [],
+  "contributes": {
+    "blocks": [
+      {
+        "id": "inquiry-cta",
+        "label": "询盘 CTA",
+        "description": "深色行动号召区，带 WhatsApp 按钮",
+        "fields": [
+          { "key": "heading", "label": "标题", "type": "string", "default": "需要报价？" },
+          { "key": "text", "label": "文案", "type": "text", "default": "告诉我们数量与目的地，24 小时内回复。" },
+          { "key": "whatsapp", "label": "WhatsApp 号码", "type": "string", "default": "" }
+        ],
+        "template": "<section style=\"background:#0f172a;color:#fff;border-radius:16px;padding:32px;margin:24px 0;text-align:center\"><h3 style=\"margin:0 0 8px;font-size:24px\">{{ heading }}</h3><p style=\"opacity:.8;margin:0 0 20px\">{{ text }}</p>{% if whatsapp %}<a href=\"https://wa.me/{{ whatsapp }}\" style=\"background:#25d366;color:#fff;padding:12px 28px;border-radius:999px;text-decoration:none;font-weight:600\">WhatsApp 询盘</a>{% endif %}</section>"
+      },
+      {
+        "id": "price-card",
+        "label": "价格卡",
+        "description": "FOB 价格与 MOQ 展示卡",
+        "fields": [
+          { "key": "price", "label": "价格", "type": "string", "default": "$89" },
+          { "key": "unit", "label": "单位", "type": "string", "default": "FOB Shenzhen / 台" },
+          { "key": "moq", "label": "MOQ", "type": "string", "default": "100 台起" }
+        ],
+        "template": "<div style=\"border:1px solid #e2e8f0;border-radius:16px;padding:24px;margin:24px 0;display:flex;gap:24px;align-items:center\"><div style=\"font-size:36px;font-weight:700;color:#4f46e5\">{{ price }}</div><div><div>{{ unit }}</div><div style=\"color:#64748b;font-size:14px\">MOQ：{{ moq }}</div></div></div>"
+      }
+    ],
+    "field_types": [
+      {
+        "id": "brand-color",
+        "label": "品牌色",
+        "base": "color",
+        "instruction": "十六进制颜色，如 #4f46e5"
+      },
+      {
+        "id": "whatsapp-number",
+        "label": "WhatsApp 号码",
+        "base": "string",
+        "instruction": "含国家区号的纯数字，如 8613800000000"
+      }
+    ]
+  }
+}

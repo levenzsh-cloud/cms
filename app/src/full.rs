@@ -2947,6 +2947,67 @@ async fn admin(
             audit(&mut db, &auth.actor, "plugin.settings", id, "");
             return ok(json!({"plugin": id, "values": db["kv"][id]["settings"]}));
         }
+        ("GET", [p]) if p == "mcp-servers" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let db = cms.db.lock().unwrap();
+            let items: Vec<Json> = db["mcpServers"].as_array().cloned()
+                .unwrap_or_default().into_iter().map(|mut s| {
+                    if let Some(o) = s.as_object_mut() { o.remove("token"); }
+                    s
+                }).collect();
+            return ok(json!({"items": items}));
+        }
+        ("POST", [p]) if p == "mcp-servers" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let name = body["name"].as_str().unwrap_or("").trim().to_string();
+            let url = body["url"].as_str().unwrap_or("").trim().to_string();
+            let token = body["token"].as_str().unwrap_or("").to_string();
+            if name.is_empty() || url.is_empty() {
+                return fail(422, "validation_failed", "名称和 URL 必填");
+            }
+            if let Err(e) = crate::cms::mcp_url_allowed(&url) {
+                return fail(422, "validation_failed", &e);
+            }
+            let slug: String = name.to_lowercase().chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect::<String>().trim_matches('-').to_string();
+            let slug = if slug.is_empty() { "ext".to_string() } else { slug };
+            let tools = match crate::cms::mcp_discover(&url, &token).await {
+                Ok(t) => t,
+                Err(e) => return fail(502, "mcp_connect_failed", &e),
+            };
+            let server = json!({"slug": slug, "name": name, "url": url,
+                "token": token, "enabled": true, "status": "connected",
+                "toolCount": tools.len(),
+                "tools": tools.iter().map(|t| json!({
+                    "name": t["name"], "description": t["description"]}))
+                    .collect::<Vec<_>>(),
+                "createdAt": now()});
+            {
+                let mut db = cms.db.lock().unwrap();
+                if db["mcpServers"].is_null() { db["mcpServers"] = json!([]); }
+                let arr = db["mcpServers"].as_array_mut().unwrap();
+                arr.retain(|s| s["slug"] != slug);
+                arr.push(server.clone());
+                audit(&mut db, &auth.actor, "mcp_server.connect", &slug, &url);
+            }
+            cms.register_mcp_server(&server, tools);
+            let mut out = server;
+            if let Some(o) = out.as_object_mut() { o.remove("token"); }
+            return ok(out);
+        }
+        ("DELETE", [p, slug]) if p == "mcp-servers" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            {
+                let mut db = cms.db.lock().unwrap();
+                if let Some(arr) = db["mcpServers"].as_array_mut() {
+                    arr.retain(|s| s["slug"] != *slug);
+                }
+                audit(&mut db, &auth.actor, "mcp_server.remove", slug, "");
+            }
+            cms.kernel.remove_plugin(&format!("mcp.{slug}"));
+            return ok(json!({"ok": true}));
+        }
         ("GET", [p, s2]) if p == "infra" && s2 == "status" => {
             return ok(json!({
                 "s3": crate::infra::s3_config().map(|c| json!({
