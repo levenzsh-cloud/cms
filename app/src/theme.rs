@@ -250,8 +250,13 @@ fn render_uncached(db: &Json, path: &str) -> (u16, String) {
         }).collect();
         render_blocks(db, &placeholders.join("\n"))
     };
+    // 公开集合 slug 列表：主题导航据此显隐链接，没导入数据时不指向 404
+    let public_types: Vec<String> = db["postTypes"].as_array().cloned().unwrap_or_default()
+        .iter().filter_map(|t| t["slug"].as_str().map(|s| s.to_string()))
+        .filter(|slug| public_collection(db, slug).is_some()).collect();
     let mut ctx = json!({
         "site": site, "settings": settings, "locale": locale,
+        "publicTypes": public_types,
         "homeSectionsHtml": home_sections_html,
         "locales": locale_links, "localePrefix": prefix, "homeUrl": home_url,
         "year": 2026,

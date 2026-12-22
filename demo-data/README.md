@@ -7,3 +7,7 @@
 3. 先 Dry-run 预检，再点「导入」，然后到外观切 Hospitality 主题
 
 导入幂等：已存在的条目（同类型+slug）跳过，可重复导入。
+
+## auraffe.ndjson（公司站演示数据）
+auraffe.com 全站数据：199 个产品型号、97 个项目案例、6 篇指南（标题/摘要/正文/封面图 URL）。
+导入后外观切 Hospitality 主题，品牌/Hero 文案在外观设置里填。

@@ -49,9 +49,9 @@ fbq('track', 'PageView');
   <a class="brand" href="{{ homeUrl | safe }}">{{ settings.brand }}</a>
   <nav>
     <a href="{{ homeUrl | safe }}">Home</a>
-    <a href="{{ localePrefix | safe }}/project">Projects</a>
-    <a href="{{ localePrefix | safe }}/model">Catalogue</a>
-    <a href="{{ localePrefix | safe }}/guide">Guides</a>
+    {% if 'project' in publicTypes %}<a href="{{ localePrefix | safe }}/project">Projects</a>{% endif %}
+    {% if 'model' in publicTypes %}<a href="{{ localePrefix | safe }}/model">Catalogue</a>{% endif %}
+    {% if 'guide' in publicTypes %}<a href="{{ localePrefix | safe }}/guide">Guides</a>{% endif %}
     <a href="#inquiry">Contact</a>
   </nav>
   <div class="lang-switch">

@@ -3,7 +3,7 @@
 <section class="hero">
   <h1>{{ settings.heroTitle }}</h1>
   <p>{{ settings.heroSubtitle }}</p>
-  <a class="cta" href="{{ localePrefix | safe }}/model">{{ settings.heroCta }}</a>
+  <a class="cta" href="{% if 'model' in publicTypes %}{{ localePrefix | safe }}/model{% else %}#inquiry{% endif %}">{{ settings.heroCta }}</a>
   <a class="cta ghost" href="#inquiry">Get a BOQ quote</a>
 </section>
 

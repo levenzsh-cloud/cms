@@ -2013,32 +2013,6 @@ pub fn builtin_templates() -> Vec<Json> {
     ]
 }
 
-/// 安装内置模板（schema + seed，幂等：已存在的条目跳过），返回 seeded 条数
-fn install_template(db: &mut Json, site_slug: &str, slug: &str, actor: &str) -> Option<usize> {
-    let tpl = builtin_templates().into_iter().find(|t| t["slug"] == slug)?;
-    apply_schema(db, site_slug, &tpl["schema"], actor);
-    let mut seeded = 0;
-    for seed in tpl["seed"].as_array().cloned().unwrap_or_default() {
-        let exists = arr(db, "entries").iter().any(|e|
-            e["siteSlug"] == site_slug && e["postType"] == seed["postType"]
-            && e["slug"] == seed["slug"]);
-        if !exists {
-            let id = next_id(db);
-            let status = seed["status"].as_str().unwrap_or("draft");
-            db["entries"].as_array_mut().unwrap().push(json!({
-                "id": id, "siteSlug": site_slug, "postType": seed["postType"],
-                "slug": seed["slug"], "locale": "zh-CN", "status": status,
-                "draftData": seed["data"],
-                "publishedData": if status == "published" { seed["data"].clone() } else { Json::Null },
-                "version": 1, "authorId": null, "createdAt": now(), "updatedAt": now(),
-                "publishedAt": if status == "published" { json!(now()) } else { Json::Null },
-                "scheduledAt": null, "unpublishAt": null, "trashedAt": null, "versions": []}));
-            seeded += 1;
-        }
-    }
-    audit(db, actor, "template.install", slug, "");
-    Some(seeded)
-}
 
 fn apply_schema(db: &mut Json, site: &str, schema: &Json, actor: &str) -> Json {
     let mut created = Vec::new();

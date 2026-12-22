@@ -51,8 +51,8 @@ fbq('track', 'PageView');
     <p class="tagline">{{ settings.tagline }}</p>
     <nav class="nav">
       <a href="{{ homeUrl | safe }}">Home</a>
-      <a href="{{ localePrefix | safe }}/article">Essays</a>
-      <a href="{{ localePrefix | safe }}/product">Products</a>
+      {% if 'article' in publicTypes %}<a href="{{ localePrefix | safe }}/article">Essays</a>{% endif %}
+      {% if 'product' in publicTypes %}<a href="{{ localePrefix | safe }}/product">Products</a>{% endif %}
       <a href="#contact">Contact</a>
       <span class="lang">{% for l in locales %}<a href="{{ l.url | safe }}"{% if l.active %} class="active"{% endif %}>{{ l.label }}</a>{% endfor %}</span>
     </nav>
