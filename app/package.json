@@ -42,7 +42,8 @@
         "tailwindcss": "^4.3.3",
         "tw-animate-css": "^1.5.0",
         "typescript": "^5.9.3",
-        "vite": "npm:@voidzero-dev/vite-plus-core@8.3.8001"
+        "vite": "npm:@voidzero-dev/vite-plus-core@8.3.8001",
+        "yjs": "^13.6.33"
     },
     "devDependencies": {
         "@testing-library/react": "^16.3.3",

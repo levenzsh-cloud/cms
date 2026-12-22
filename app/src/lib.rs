@@ -5,6 +5,7 @@ pub mod full;
 pub mod genplugin;
 pub mod storage;
 pub mod theme;
+pub mod infra;
 pub mod config;
 mod console;
 pub mod events;

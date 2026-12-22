@@ -45,6 +45,7 @@ pub struct Auth {
     pub caps: Vec<String>,
     pub actor: String,
     pub role: String,
+    pub quota_error: Option<String>,
 }
 
 impl Auth {
@@ -91,6 +92,12 @@ pub fn rand_hex(bytes: usize) -> String {
 }
 
 /// SHA-256（自实现，避免新依赖；密码/令牌只存哈希）
+pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    use ring::digest::{digest, SHA256};
+    digest(&SHA256, bytes).as_ref().iter()
+        .map(|b| format!("{b:02x}")).collect()
+}
+
 pub fn sha256_hex(input: &str) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -561,6 +568,7 @@ pub fn authenticate(cms: &Cms, token: &str) -> Auth {
                 role,
                 user: Some(u),
                 api_key: None,
+                quota_error: None,
             };
         }
     }
@@ -569,10 +577,32 @@ pub fn authenticate(cms: &Cms, token: &str) -> Auth {
             && k["expiresAt"].as_i64().map(|e| e > now()).unwrap_or(true)).cloned()
     {
         let kid = k["id"].clone();
+        // 配额：每分钟速率 + 每日总量（0 = 不限；新建 key 默认 120/分钟、10000/天）
+        let per_minute = k["rateLimitPerMinute"].as_i64().unwrap_or(0);
+        let per_day = k["dailyQuota"].as_i64().unwrap_or(0);
+        let minute_window = now() / 60;
+        let day_window = now() / 86400;
+        let mut quota_error = None;
         if let Some(stored) = db["apiKeys"].as_array_mut().unwrap()
             .iter_mut().find(|x| x["id"] == kid)
         {
             stored["lastUsedAt"] = json!(now());
+            if stored["usageMinute"]["window"].as_i64() != Some(minute_window) {
+                stored["usageMinute"] = json!({"window": minute_window, "count": 0});
+            }
+            if stored["usageDay"]["window"].as_i64() != Some(day_window) {
+                stored["usageDay"] = json!({"window": day_window, "count": 0});
+            }
+            let m = stored["usageMinute"]["count"].as_i64().unwrap_or(0) + 1;
+            let d = stored["usageDay"]["count"].as_i64().unwrap_or(0) + 1;
+            stored["usageMinute"]["count"] = json!(m);
+            stored["usageDay"]["count"] = json!(d);
+            if per_minute > 0 && m > per_minute {
+                quota_error = Some(format!(
+                    "API key 速率超限（{per_minute}/分钟），请稍后重试"));
+            } else if per_day > 0 && d > per_day {
+                quota_error = Some(format!("API key 每日配额已用完（{per_day}/天）"));
+            }
         }
         let scopes: Vec<String> = k["scopes"].as_array().cloned().unwrap_or_default()
             .iter().filter_map(|s| s.as_str().map(|s| s.to_string())).collect();
@@ -582,6 +612,7 @@ pub fn authenticate(cms: &Cms, token: &str) -> Auth {
             role: "agent".into(),
             user: None,
             api_key: Some(k),
+            quota_error,
         };
     }
     Auth::default()
@@ -1426,6 +1457,148 @@ pub fn rag_search(db: &Json, query_vec: &[f64], top_k: usize) -> Vec<Json> {
     })).collect()
 }
 
+
+/* ---- SMTP 邮件 ---- */
+
+pub struct SmtpConfig {
+    host: String, port: u16, user: String, pass: String,
+    from: String, tls: String, // starttls | tls | none
+}
+pub fn smtp_config() -> Option<SmtpConfig> {
+    let host = std::env::var("CMS_SMTP_HOST").ok()?;
+    let tls = std::env::var("CMS_SMTP_TLS").unwrap_or_else(|_| "starttls".to_string());
+    let port = std::env::var("CMS_SMTP_PORT").ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(if tls == "tls" { 465 } else { 587 });
+    Some(SmtpConfig {
+        host, port,
+        user: std::env::var("CMS_SMTP_USER").unwrap_or_default(),
+        pass: std::env::var("CMS_SMTP_PASS").unwrap_or_default(),
+        from: std::env::var("CMS_SMTP_FROM")
+            .unwrap_or_else(|_| "no-reply@localhost".to_string()),
+        tls,
+    })
+}
+
+fn b64_encode(bytes: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk.len();
+        let v = chunk.iter().fold(0u32, |a, b| (a << 8) | *b as u32) << (8 * (3 - n));
+        for i in 0..4 {
+            out.push(if i <= n { T[(v >> (18 - 6 * i)) as usize & 63] as char } else { '=' });
+        }
+    }
+    out
+}
+
+async fn smtp_read<S>(stream: &mut S) -> Result<String, String>
+where S: tokio::io::AsyncRead + Unpin {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    loop {
+        let n = tokio::time::timeout(std::time::Duration::from_secs(15),
+            stream.read(&mut tmp)).await
+            .map_err(|_| "SMTP 读取超时".to_string())?
+            .map_err(|e| e.to_string())?;
+        if n == 0 { break; }
+        buf.extend_from_slice(&tmp[..n]);
+        let text = String::from_utf8_lossy(&buf);
+        // 多行响应以 "250 " 结尾（第四字符为空格）
+        if text.lines().last().map(|l| l.len() >= 4 && l.as_bytes()[3] == b' ')
+            .unwrap_or(false) && text.ends_with('\n')
+        {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).to_string())
+}
+
+async fn smtp_cmd<S>(stream: &mut S, cmd: &str, expect: &str) -> Result<String, String>
+where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {
+    use tokio::io::AsyncWriteExt;
+    stream.write_all(format!("{cmd}\r\n").as_bytes()).await
+        .map_err(|e| e.to_string())?;
+    let resp = smtp_read(stream).await?;
+    if resp.starts_with(expect) {
+        Ok(resp)
+    } else {
+        Err(format!("SMTP 期望 {expect}，收到：{}", resp.trim()))
+    }
+}
+
+async fn smtp_session<S>(stream: &mut S, cfg: &SmtpConfig, to: &str,
+                         subject: &str, body: &str) -> Result<(), String>
+where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {
+    smtp_cmd(stream, "EHLO lumen-cms", "250").await?;
+    if !cfg.user.is_empty() {
+        smtp_cmd(stream, "AUTH LOGIN", "334").await?;
+        smtp_cmd(stream, &b64_encode(cfg.user.as_bytes()), "334").await?;
+        smtp_cmd(stream, &b64_encode(cfg.pass.as_bytes()), "235").await?;
+    }
+    smtp_cmd(stream, &format!("MAIL FROM:<{}>", cfg.from), "250").await?;
+    smtp_cmd(stream, &format!("RCPT TO:<{to}>"), "250").await?;
+    smtp_cmd(stream, "DATA", "354").await?;
+    let msg = format!(
+        "From: Lumen CMS <{}>\r\nTo: <{to}>\r\nSubject: =?UTF-8?B?{}?=\r\n\
+         MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n{}\r\n.\r\n",
+        cfg.from, b64_encode(subject.as_bytes()),
+        body.replace('\n', "\r\n"));
+    use tokio::io::AsyncWriteExt;
+    stream.write_all(msg.as_bytes()).await.map_err(|e| e.to_string())?;
+    let resp = smtp_read(stream).await?;
+    if !resp.starts_with("250") {
+        return Err(format!("SMTP DATA 失败：{}", resp.trim()));
+    }
+    let _ = smtp_cmd(stream, "QUIT", "221").await;
+    Ok(())
+}
+
+pub async fn send_mail(to: &str, subject: &str, body: &str) -> Result<(), String> {
+    let cfg = smtp_config().ok_or("SMTP 未配置（CMS_SMTP_HOST）")?;
+    let tcp = tokio::net::TcpStream::connect((cfg.host.as_str(), cfg.port)).await
+        .map_err(|e| format!("SMTP 连接失败：{e}"))?;
+    if cfg.tls == "none" {
+        let mut stream = tcp;
+        let greeting = smtp_read(&mut stream).await?;
+        if !greeting.starts_with("220") {
+            return Err(format!("SMTP 问候异常：{}", greeting.trim()));
+        }
+        return smtp_session(&mut stream, &cfg, to, subject, body).await;
+    }
+    // TLS（隐式或 STARTTLS）
+    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let client_config = tokio_rustls::rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client_config));
+    let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(cfg.host.clone())
+        .map_err(|e| e.to_string())?;
+    if cfg.tls == "tls" {
+        let mut stream = connector.connect(server_name, tcp).await
+            .map_err(|e| format!("SMTP TLS 失败：{e}"))?;
+        let greeting = smtp_read(&mut stream).await?;
+        if !greeting.starts_with("220") {
+            return Err(format!("SMTP 问候异常：{}", greeting.trim()));
+        }
+        smtp_session(&mut stream, &cfg, to, subject, body).await
+    } else {
+        let mut stream = tcp;
+        let greeting = smtp_read(&mut stream).await?;
+        if !greeting.starts_with("220") {
+            return Err(format!("SMTP 问候异常：{}", greeting.trim()));
+        }
+        smtp_cmd(&mut stream, "EHLO lumen-cms", "250").await?;
+        smtp_cmd(&mut stream, "STARTTLS", "220").await?;
+        let mut tls_stream = connector.connect(server_name, stream).await
+            .map_err(|e| format!("SMTP STARTTLS 失败：{e}"))?;
+        smtp_session(&mut tls_stream, &cfg, to, subject, body).await
+    }
+}
+
 /// 任务队列：持久化在 db.jobs，后台线程周期处理（webhook 重试等）。
 pub fn enqueue_job(db: &mut Json, kind: &str, payload: Json, run_at: i64) {
     if db["jobs"].is_null() { db["jobs"] = json!([]); }
@@ -1836,6 +2009,10 @@ pub async fn dispatch(
     auth: &Auth,
     idem: Option<&str>,
 ) -> Resp {
+    if let Some(err) = &auth.quota_error {
+        cms.save();
+        return fail(429, "quota_exceeded", err);
+    }
     let resp = dispatch_inner(cms, method, path, query, body, auth, idem).await;
     cms.save();
     resp
@@ -2527,7 +2704,24 @@ async fn admin(
                 u["resetTokenHash"] = json!(sha256_hex(&token));
                 u["resetExpiresAt"] = json!(now() + 3600);
             }
-            // 未接 SMTP 时把 token 回给本地管理员（生产接邮件后移除）
+            if smtp_config().is_some() {
+                let base = std::env::var("CMS_PUBLIC_URL")
+                    .unwrap_or_else(|_| "http://localhost:8000".to_string());
+                let mail_body = format!(
+                    "你好，\n\n有人请求重置 Lumen CMS 账号密码。\n\
+                     打开链接设置新密码（1 小时内有效）：\n{base}/admin?reset={token}\n\n\
+                     如果不是你本人操作，请忽略这封邮件。");
+                let to = email.to_string();
+                // 异步发送，不阻塞响应（也不泄露邮箱是否存在）
+                tokio::spawn(async move {
+                    if let Err(e) = send_mail(&to, "Lumen CMS 密码重置", &mail_body).await {
+                        eprintln!("[cms] 重置邮件发送失败：{e}");
+                    }
+                });
+                return ok(json!({"ok": true,
+                    "message": "若邮箱存在，重置邮件已发送"}));
+            }
+            // 未配置 SMTP 时把 token 回给本地管理员（仅本地开发）
             return ok(json!({"ok": true, "message": "若邮箱存在，重置链接已生成",
                              "devResetToken": token}));
         }
@@ -2752,6 +2946,97 @@ async fn admin(
             }
             audit(&mut db, &auth.actor, "plugin.settings", id, "");
             return ok(json!({"plugin": id, "values": db["kv"][id]["settings"]}));
+        }
+        ("GET", [p, s2]) if p == "infra" && s2 == "status" => {
+            return ok(json!({
+                "s3": crate::infra::s3_config().map(|c| json!({
+                    "endpoint": c.endpoint, "bucket": c.bucket, "region": c.region})),
+                "redis": crate::infra::redis_addr().map(|(h, p, _)| json!({
+                    "host": h, "port": p, "ping": crate::infra::redis_ping()})),
+                "mediaDir": media_dir().to_string_lossy(),
+            }));
+        }
+        ("GET", [p, doc]) if p == "collab" => {
+            if let Err(r) = auth.require("content:read") { return r; }
+            let since: i64 = query.get("since").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let db = cms.db.lock().unwrap();
+            let room = &db["collab"][doc];
+            let updates: Vec<Json> = room["updates"].as_array().cloned()
+                .unwrap_or_default().into_iter()
+                .filter(|u| u["seq"].as_i64().unwrap_or(0) > since).collect();
+            let presence: Vec<Json> = room["presence"].as_object().cloned()
+                .unwrap_or_default().into_iter()
+                .filter(|(_, v)| v["at"].as_i64().unwrap_or(0) > now() - 10)
+                .map(|(client, v)| json!({"client": client, "name": v["name"],
+                    "color": v["color"], "cursor": v["cursor"]}))
+                .collect();
+            return ok(json!({"updates": updates, "presence": presence,
+                "seq": room["seq"].as_i64().unwrap_or(0)}));
+        }
+        ("POST", [p, doc, sub]) if p == "collab" && sub == "update" => {
+            if let Err(r) = auth.require("content:write") { return r; }
+            let update = body["update"].as_str().unwrap_or("");
+            if update.is_empty() || update.len() > 1_000_000 {
+                return fail(422, "validation_failed", "update 无效或过大");
+            }
+            let mut db = cms.db.lock().unwrap();
+            if db["collab"].is_null() { db["collab"] = json!({}); }
+            if db["collab"][doc].is_null() {
+                db["collab"][doc] = json!({"seq": 0, "updates": [], "presence": {}});
+            }
+            let seq = db["collab"][doc]["seq"].as_i64().unwrap_or(0) + 1;
+            db["collab"][doc]["seq"] = json!(seq);
+            let snapshot = body["snapshot"].as_bool().unwrap_or(false);
+            if snapshot {
+                // 客户端全量快照：替换历史，控制体积
+                db["collab"][doc]["updates"] = json!([{
+                    "seq": seq, "client": body["client"], "update": update,
+                    "snapshot": true, "at": now()}]);
+            } else {
+                db["collab"][doc]["updates"].as_array_mut().unwrap().push(json!({
+                    "seq": seq, "client": body["client"], "update": update,
+                    "at": now()}));
+                let arr = db["collab"][doc]["updates"].as_array_mut().unwrap();
+                if arr.len() > 500 {
+                    let tail: Vec<Json> = arr.split_off(arr.len() - 500);
+                    *arr = tail;
+                }
+            }
+            return ok(json!({"ok": true, "seq": seq}));
+        }
+        ("POST", [p, doc, sub]) if p == "collab" && sub == "presence" => {
+            if let Err(r) = auth.require("content:read") { return r; }
+            let client = body["client"].as_str().unwrap_or("");
+            if client.is_empty() {
+                return fail(422, "validation_failed", "client 不能为空");
+            }
+            let mut db = cms.db.lock().unwrap();
+            if db["collab"].is_null() { db["collab"] = json!({}); }
+            if db["collab"][doc].is_null() {
+                db["collab"][doc] = json!({"seq": 0, "updates": [], "presence": {}});
+            }
+            db["collab"][doc]["presence"][client] = json!({
+                "name": body["name"], "color": body["color"],
+                "cursor": body["cursor"], "at": now()});
+            return ok(json!({"ok": true}));
+        }
+        ("GET", [p, s2]) if p == "mail" && s2 == "status" => {
+            return ok(json!({"configured": smtp_config().is_some(),
+                "host": std::env::var("CMS_SMTP_HOST").unwrap_or_default(),
+                "tls": std::env::var("CMS_SMTP_TLS")
+                    .unwrap_or_else(|_| "starttls".to_string())}));
+        }
+        ("POST", [p, s2]) if p == "mail" && s2 == "test" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let to = body["to"].as_str().unwrap_or("").to_string();
+            if !to.contains('@') {
+                return fail(422, "validation_failed", "收件邮箱无效");
+            }
+            return match send_mail(&to, "Lumen CMS 测试邮件",
+                "这是一封来自 Lumen CMS 的 SMTP 测试邮件。收到说明邮件配置正确。").await {
+                Ok(()) => ok(json!({"ok": true})),
+                Err(e) => fail(502, "smtp_failed", &e),
+            };
         }
         ("GET", [p, s2]) if p == "rag" && s2 == "status" => {
             let db = cms.db.lock().unwrap();
@@ -3774,6 +4059,14 @@ fn collection_crud(
                 item["preset"] = json!(preset);
                 item["revokedAt"] = Json::Null;
                 item["lastUsedAt"] = Json::Null;
+                if item["rateLimitPerMinute"].is_null() {
+                    item["rateLimitPerMinute"] = json!(120);
+                }
+                if item["dailyQuota"].is_null() {
+                    item["dailyQuota"] = json!(10000);
+                }
+                item["usageMinute"] = json!({"window": 0, "count": 0});
+                item["usageDay"] = json!({"window": 0, "count": 0});
                 secret = json!(raw);
             }
             if key == "webhooks" {
@@ -4476,10 +4769,51 @@ fn media_api(
                 out["deduplicated"] = json!(true);
                 return ok(out);
             }
-            // 文件落盘：dataUrl 解码写入媒体目录，url 指向 /media-files/（不再把大文件塞进 DB）
-            let (stored_url, stored_data_url) = store_media_file(data_url, &filename, &sha)
-                .map(|u| (u, ""))
-                .unwrap_or_else(|| (body["url"].as_str().unwrap_or("").to_string(), data_url));
+            // 媒体存储：配了 S3 走对象存储，否则落盘 /media-files/
+            let (stored_url, stored_data_url) = {
+                let s3_url = match crate::infra::s3_config() {
+                    Some(cfg) => {
+                        let comma = data_url.find(',');
+                        match comma.filter(|c| data_url[..*c].contains(";base64")) {
+                            Some(c) => {
+                                let bytes = base64_decode(&data_url[c + 1..])
+                                    .unwrap_or_default();
+                                let safe: String = filename.chars().map(|ch| {
+                                    if ch.is_ascii_alphanumeric() || ".-_".contains(ch) {
+                                        ch
+                                    } else { '-' }
+                                }).collect();
+                                let key = format!("{}/{}-{safe}", cfg.prefix,
+                                    &sha[..16.min(sha.len())]);
+                                // media_api 是同步函数：在独立线程跑 async 上传
+                                let mime_owned = mime.to_string();
+                                let joined = std::thread::spawn(move || {
+                                    let rt = tokio::runtime::Builder::new_current_thread()
+                                        .enable_all().build().unwrap();
+                                    rt.block_on(crate::infra::s3_put(
+                                        &cfg, &key, bytes, &mime_owned))
+                                }).join();
+                                match joined.unwrap_or_else(|_| Err("S3 线程异常".into())) {
+                                    Ok(u) => Some(u),
+                                    Err(e) => {
+                                        eprintln!("[cms] S3 上传失败，回退本地：{e}");
+                                        None
+                                    }
+                                }
+                            }
+                            None => None,
+                        }
+                    }
+                    None => None,
+                };
+                match s3_url {
+                    Some(u) => (u, ""),
+                    None => store_media_file(data_url, &filename, &sha)
+                        .map(|u| (u, ""))
+                        .unwrap_or_else(|| (
+                            body["url"].as_str().unwrap_or("").to_string(), data_url)),
+                }
+            };
             let id = next_id(&mut db);
             let item = json!({
                 "id": id, "siteSlug": site, "filename": filename, "mimeType": mime,

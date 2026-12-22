@@ -234,7 +234,106 @@ function RichText({ value, onChange }: Json) {
     </div>;
 }
 
-function FieldEditor({ field, value, onChange, components, postType }: Json) {
+/* Yjs 实时协作编辑：CRDT 文档经 HTTP 中继同步（800ms 轮询），含在线 presence */
+function CollabText({ entryId, fieldKey, value, onChange }: Json) {
+    const [presence, setPresence] = useState<Json[]>([]);
+    const [text, setText] = useState(value || '');
+    const stateRef = useRef<Json>(null);
+    useEffect(() => {
+        let stopped = false;
+        const client = Math.random().toString(36).slice(2, 10);
+        const colors = ['#6366f1', '#ec4899', '#f59e0b', '#10b981', '#3b82f6'];
+        const color = colors[client.charCodeAt(0) % colors.length];
+        const docId = `entry-${entryId}-${fieldKey}`;
+        (async () => {
+            const Y = await import('yjs');
+            if (stopped) return;
+            const doc = new Y.Doc();
+            const ytext = doc.getText('body');
+            const b64 = (u: Uint8Array) => btoa(String.fromCharCode(...u));
+            const unb64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+            let seq = 0;
+            let seeded = false;
+            const pull = async () => {
+                try {
+                    const r = await api(`/admin-api/v1/collab/${docId}?since=${seq}`);
+                    for (const u of r.updates || []) {
+                        if (u.client !== client) Y.applyUpdate(doc, unb64(u.update), 'remote');
+                        seq = Math.max(seq, u.seq);
+                    }
+                    setPresence((r.presence || []).filter((p: Json) => p.client !== client));
+                    if (!seeded) {
+                        seeded = true;
+                        if (ytext.length === 0 && value) {
+                            ytext.insert(0, value);
+                        }
+                        setText(ytext.toString());
+                    }
+                } catch { /* 轮询失败下轮重试 */ }
+            };
+            await pull();
+            doc.on('update', async (update: Uint8Array, origin: Json) => {
+                setText(ytext.toString());
+                onChange(ytext.toString());
+                if (origin === 'remote') return;
+                try {
+                    // 不用 POST 返回的 seq 推进游标：并发时可能跳过对方的更新，
+                    // 游标只由 pull 推进（自己的更新会被 client 过滤）
+                    await api(`/admin-api/v1/collab/${docId}/update`, {
+                        method: 'POST',
+                        body: { client, update: b64(update) },
+                    });
+                } catch { /* ignore */ }
+            });
+            const beat = () => api(`/admin-api/v1/collab/${docId}/presence`, {
+                method: 'POST',
+                body: { client, name: '编辑者', color },
+            }).catch(() => {});
+            beat();
+            const timer = setInterval(() => { pull(); beat(); }, 800);
+            stateRef.current = { doc, ytext, timer };
+        })();
+        return () => {
+            stopped = true;
+            if (stateRef.current?.timer) clearInterval(stateRef.current.timer);
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [entryId, fieldKey]);
+    const edit = (next: string) => {
+        setText(next);
+        const st = stateRef.current;
+        if (!st) { onChange(next); return; }
+        const cur = st.ytext.toString();
+        if (cur === next) return;
+        // 前后缀 diff，只改变化段，保留并发合并语义
+        let start = 0;
+        while (start < cur.length && start < next.length && cur[start] === next[start]) start++;
+        let endCur = cur.length;
+        let endNext = next.length;
+        while (endCur > start && endNext > start && cur[endCur - 1] === next[endNext - 1]) {
+            endCur--; endNext--;
+        }
+        st.doc.transact(() => {
+            if (endCur > start) st.ytext.delete(start, endCur - start);
+            if (endNext > start) st.ytext.insert(start, next.slice(start, endNext));
+        });
+    };
+    return <div>
+        <div className="mb-1.5 flex items-center gap-2 text-xs text-muted-foreground">
+            <span className="inline-block h-2 w-2 rounded-full bg-emerald-500" />
+            实时协作中（Yjs）
+            {presence.map((p: Json) => (
+                <span key={p.client} className="rounded-full px-2 py-0.5 text-white"
+                    style={{ background: p.color }}>{p.name}</span>
+            ))}
+            {!presence.length && <span>暂无其他编辑者</span>}
+        </div>
+        <TextArea rows={10} value={text} onChange={(e: Json) => edit(e.target.value)}
+            placeholder="多人同时编辑这里，修改实时合并…" />
+    </div>;
+}
+
+function FieldEditor({ field, value, onChange, components, postType, entryId }: Json) {
     const [options, setOptions] = useState<Json[]>([]);
     const [media, setMedia] = useState<Json[]>([]);
     const ty = field.type;
@@ -256,7 +355,9 @@ function FieldEditor({ field, value, onChange, components, postType }: Json) {
     );
     switch (ty) {
         case 'text': return wrap(<TextArea rows={3} value={value || ''} onChange={(e) => onChange(e.target.value)} />);
-        case 'rich_html': return wrap(<RichText value={value} onChange={onChange} />);
+        case 'rich_html': return wrap(entryId
+            ? <CollabText entryId={entryId} fieldKey={field.key} value={value} onChange={onChange} />
+            : <RichText value={value} onChange={onChange} />);
         case 'number': return wrap(<TextInput type="number"  value={value ?? ''}
             onChange={(e) => onChange(e.target.value === '' ? null : Number(e.target.value))} />);
         case 'boolean': return wrap(<label className="flex items-center gap-2 text-sm">
@@ -547,7 +648,7 @@ function ContentList({ pt, go, notify }: Json) {
                                 : <Btn onClick={() => act(e.id, 'trash')}>回收站</Btn>}
                         </div></td>
                     </tr>)}
-                    {!items.length && <tr><td colSpan={7} className="p-6 text-center text-muted-foreground">暂无内容</td></tr>}
+                    {!items.length && <tr><td colSpan={8} className="p-6 text-center text-muted-foreground">暂无内容</td></tr>}
                 </tbody>
             </table>
         </div>
@@ -618,6 +719,7 @@ function EntryEditor({ pt, entryId, components, go, notify }: Json) {
             <div className={`${card} space-y-4`}>
                 {(pt.fields || []).map((f: Json) => (
                     <FieldEditor key={f.key} field={f} value={data[f.key]} components={components} postType={pt.slug}
+                        entryId={isNew ? null : entryId}
                         onChange={(v: Json) => setData({ ...data, [f.key]: v })} />
                 ))}
                 {!isSingleton && !isNew && <SeoFields data={data} setData={setData}
@@ -1045,18 +1147,23 @@ function ApiKeys({ notify, agentMode }: Json) {
         <div className="overflow-auto rounded-xl border bg-card text-card-foreground shadow-sm">
             <table className="w-full text-sm"><thead><tr className="border-b text-left ">
                 <th className="p-3">名称</th><th className="p-3">前缀</th><th className="p-3">预设</th>
-                <th className="p-3">Scopes</th><th className="p-3">最后使用</th><th className="p-3">状态</th><th className="p-3" /></tr></thead>
+                <th className="p-3">Scopes</th><th className="p-3">配额/用量</th><th className="p-3">最后使用</th><th className="p-3">状态</th><th className="p-3" /></tr></thead>
                 <tbody>{keys.map((k) => <tr key={k.id} className="border-b last:border-0 ">
                     <td className="p-3 font-medium">{k.name}</td><td className="p-3 font-mono text-xs">{k.prefix}…</td>
                     <td className="p-3"><span className={badge}>{k.preset}</span></td>
                     <td className="p-3 text-xs text-muted-foreground">{(k.scopes || []).join(', ')}</td>
+                    <td className="p-3 text-xs text-muted-foreground">
+                        {k.rateLimitPerMinute ? `${k.usageMinute?.count || 0}/${k.rateLimitPerMinute} 分钟` : '不限速'}
+                        {' · '}
+                        {k.dailyQuota ? `${k.usageDay?.count || 0}/${k.dailyQuota} 天` : '不限量'}
+                    </td>
                     <td className="p-3 text-muted-foreground">{fmtTime(k.lastUsedAt)}</td>
                     <td className="p-3">{k.revokedAt ? '已撤销' : '有效'}</td>
                     <td className="p-3">{!k.revokedAt && <Btn variant="danger" onClick={async () => {
                         await api(`${apiBase}/api-keys/${k.id}`, { method: 'DELETE' }); load(); notify('已撤销');
                     }}>撤销</Btn>}</td>
                 </tr>)}
-                {!keys.length && <tr><td colSpan={7} className="p-6 text-center text-muted-foreground">暂无 Key</td></tr>}
+                {!keys.length && <tr><td colSpan={8} className="p-6 text-center text-muted-foreground">暂无 Key</td></tr>}
                 </tbody></table>
         </div>
     </div>;

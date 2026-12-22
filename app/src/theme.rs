@@ -123,6 +123,11 @@ fn fingerprint(db: &Json) -> String {
 /// 返回 (status, html)。
 pub fn render_frontend(db: &Json, path: &str) -> (u16, String) {
     let fp = fingerprint(db);
+    // Redis 页面缓存（可选）：key 带内容指纹，内容变化自动失效
+    let redis_key = format!("cms:page:{fp}:{path}");
+    if let Some(html) = crate::infra::redis_get(&redis_key) {
+        return (200, html);
+    }
     {
         let cache = PAGE_CACHE.lock().unwrap();
         if let Some(map) = cache.as_ref() {
@@ -135,6 +140,7 @@ pub fn render_frontend(db: &Json, path: &str) -> (u16, String) {
     }
     let (status, html) = render_uncached(db, path);
     if status == 200 {
+        crate::infra::redis_setex(&redis_key, 3600, &html);
         let mut cache = PAGE_CACHE.lock().unwrap();
         cache.get_or_insert_with(HashMap::new).insert(path.to_string(), (fp, html.clone()));
     }

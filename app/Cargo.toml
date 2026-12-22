@@ -15,7 +15,7 @@ mimalloc = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "sync"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "sync", "net", "time"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 postgres = { version = "0.19", features = ["with-serde_json-1"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -24,6 +24,8 @@ argon2 = { version = "0.5", features = ["std"] }
 minijinja = { version = "2", features = ["serde"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 ring = "0.17"
+tokio-rustls = "0.26"
+webpki-roots = "1"
 
 [profile.dev]
 debug = "line-tables-only"
