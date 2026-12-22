@@ -2221,6 +2221,23 @@ function Marketplace({ notify }: Json) {
     const [pubForm, setPubForm] = useState({ name: '', publicKey: '' });
     const [pkgText, setPkgText] = useState('');
     const [allowUntrusted, setAllowUntrusted] = useState(false);
+    const [registryUrl, setRegistryUrl] = useState('');
+    useEffect(() => { if (data?.registryUrl) setRegistryUrl(data.registryUrl); }, [data?.registryUrl]);
+    const saveRegistry = async () => {
+        try {
+            await api('/admin-api/v1/marketplace/registry', { method: 'POST', body: { url: registryUrl } });
+            notify('注册表已更新'); load();
+        } catch (e: Json) { notify(e.message); }
+    };
+    const installRemote = async (c: Json) => {
+        try {
+            const r = await api('/admin-api/v1/marketplace/install', { method: 'POST', body: {
+                packageUrl: c.packageUrl, allowUntrusted,
+                approvedCaps: c.permissions || [],
+            } });
+            notify(`已安装 ${r.id}（信任级别：${r.trust}）`); load();
+        } catch (e: Json) { notify(e.message); }
+    };
     const load = () => {
         api('/admin-api/v1/marketplace/catalog').then(setData).catch((e) => notify(e.message));
         api('/admin-api/v1/marketplace/identity').then((d) => setIdentity(d.publicKey)).catch(() => {});
@@ -2259,12 +2276,24 @@ function Marketplace({ notify }: Json) {
                 Ed25519 签名包 + 信任发布者名单。签名无效直接拒绝；未信任包需显式确认；能力审批对所有包生效。
             </p>
         </div>
+        <div className={card}>
+            <h2 className="mb-1 font-semibold">远程注册表</h2>
+            <p className="mb-3 text-sm text-muted-foreground">
+                指向一个返回目录 JSON 的 https 地址（条目含 packageUrl 即可一键安装，仍走签名验签与能力审批）。
+                {data.registryError && <span className="text-destructive"> 拉取失败：{data.registryError}</span>}
+            </p>
+            <div className="flex gap-2">
+                <TextInput value={registryUrl} onChange={(e: Json) => setRegistryUrl(e.target.value)}
+                    placeholder="https://registry.example.com/catalog.json" />
+                <Btn variant="primary" onClick={saveRegistry}>保存并拉取</Btn>
+            </div>
+        </div>
         <div className="grid gap-4 md:grid-cols-2">
             {(data.catalog || []).map((c: Json) => (
                 <div key={c.id} className={card}>
                     <div className="flex items-center gap-2">
                         <h2 className="font-semibold">{c.name}</h2>
-                        <Badge variant="secondary">{c.source === 'builtin' ? '内置' : '示例'}</Badge>
+                        <Badge variant="secondary">{c.source === 'builtin' ? '内置' : c.source === 'remote' ? '远程注册表' : '示例'}</Badge>
                         {c.installedByDefault && <Badge>已随系统启用</Badge>}
                         {(data.installed || []).includes(c.id) && <Badge>已安装</Badge>}
                     </div>
@@ -2272,6 +2301,8 @@ function Marketplace({ notify }: Json) {
                     <div className="mt-2 text-xs text-muted-foreground">
                         {c.id} · v{c.version} · {c.publisher} · 能力：{(c.permissions || []).join(', ') || '无'}
                     </div>
+                    {c.packageUrl && !(data.installed || []).includes(c.id) &&
+                        <div className="mt-3"><Btn variant="primary" onClick={() => installRemote(c)}>安装</Btn></div>}
                 </div>
             ))}
         </div>

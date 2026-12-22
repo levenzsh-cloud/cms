@@ -1110,6 +1110,34 @@ fn sign_package(db: &mut Json, manifest: &Json, code: &str) -> (String, String) 
     (public_key, hex_encode(sig.as_ref()))
 }
 
+/// 同步抓取远程 JSON（注册表/插件包），5 秒超时，2MB 上限。
+fn fetch_remote_json(url: &str) -> Result<Json, String> {
+    let url = url.to_string();
+    let handle = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all().build().map_err(|e| e.to_string())?;
+        rt.block_on(async move {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(5))
+                .build().map_err(|e| e.to_string())?;
+            let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("HTTP {}", resp.status().as_u16()));
+            }
+            let text = resp.text().await.map_err(|e| e.to_string())?;
+            if text.len() > 2 * 1024 * 1024 { return Err("响应过大".into()); }
+            serde_json::from_str(&text).map_err(|e| e.to_string())
+        })
+    });
+    handle.join().map_err(|_| "抓取线程异常".to_string())?
+}
+
+fn registry_url_allowed(url: &str) -> bool {
+    if url.starts_with("https://") { return true; }
+    std::env::var("CMS_ALLOW_PRIVATE_MCP").ok().as_deref() == Some("1")
+        && url.starts_with("http://")
+}
+
 fn verify_package(public_key_hex: &str, signature_hex: &str, manifest: &Json, code: &str) -> bool {
     use ring::signature::{UnparsedPublicKey, ED25519};
     let (Some(pk), Some(sig)) = (hex_decode(public_key_hex), hex_decode(signature_hex))
@@ -3257,7 +3285,24 @@ async fn admin(
                 .filter(|p| p["status"] == "installed")
                 .filter_map(|p| p["id"].as_str().map(|s| s.to_string())).collect();
             let publishers = db["settings"]["trustedPublishers"].clone();
-            return ok(json!({"catalog": catalog, "installed": installed,
+            let registry_url = db["settings"]["marketplaceRegistryUrl"].as_str()
+                .unwrap_or("").to_string();
+            drop(db);
+            let mut merged = catalog.as_array().cloned().unwrap_or_default();
+            let mut registry_error = String::new();
+            if !registry_url.is_empty() {
+                match fetch_remote_json(&registry_url) {
+                    Ok(remote) => {
+                        for mut entry in remote.as_array().cloned().unwrap_or_default() {
+                            entry["source"] = json!("remote");
+                            merged.push(entry);
+                        }
+                    }
+                    Err(e) => registry_error = e,
+                }
+            }
+            return ok(json!({"catalog": merged, "installed": installed,
+                "registryUrl": registry_url, "registryError": registry_error,
                 "trustedPublishers": if publishers.is_array() { publishers } else { json!([]) }}));
         }
         ("GET", [p, s2]) if p == "marketplace" && s2 == "identity" => {
@@ -3296,9 +3341,34 @@ async fn admin(
             audit(&mut db, &auth.actor, "marketplace.publisher.remove", key, "");
             return ok(json!({"trustedPublishers": db["settings"]["trustedPublishers"]}));
         }
+        ("POST", [p, s2]) if p == "marketplace" && s2 == "registry" => {
+            if let Err(r) = auth.require("plugin:manage") { return r; }
+            let url = body["url"].as_str().unwrap_or("").trim().to_string();
+            if !url.is_empty() && !registry_url_allowed(&url) {
+                return fail(422, "validation_failed",
+                    "注册表 URL 必须为 https（本地开发可设 CMS_ALLOW_PRIVATE_MCP=1 允许 http）");
+            }
+            let mut db = cms.db.lock().unwrap();
+            db["settings"]["marketplaceRegistryUrl"] = json!(url);
+            audit(&mut db, &auth.actor, "marketplace.registry.set", &url, "");
+            drop(db); cms.save();
+            return ok(json!({"registryUrl": url}));
+        }
         ("POST", [p, s2]) if p == "marketplace" && s2 == "install" => {
             if let Err(r) = auth.require("plugin:manage") { return r; }
-            let pkg = &body["package"];
+            let fetched;
+            let pkg = if let Some(package_url) = body["packageUrl"].as_str() {
+                if !registry_url_allowed(package_url) {
+                    return fail(422, "validation_failed", "插件包 URL 必须为 https");
+                }
+                match fetch_remote_json(package_url) {
+                    Ok(p) => { fetched = p; &fetched }
+                    Err(e) => return fail(502, "fetch_failed",
+                        &format!("抓取插件包失败：{e}")),
+                }
+            } else {
+                &body["package"]
+            };
             let manifest = pkg["manifest"].clone();
             let code = pkg["code"].as_str().unwrap_or("").to_string();
             let id = manifest["id"].as_str().unwrap_or("").to_string();
