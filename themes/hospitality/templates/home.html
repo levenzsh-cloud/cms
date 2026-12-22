@@ -1,15 +1,33 @@
 {% extends "base.html" %}
 {% block content %}
-<section class="hero">
+<section class="hero"><div class="hero-grid"><div>
+  <div class="eyebrow">Aura FF&amp;E · Guangdong Yatai</div>
   <h1>{{ settings.heroTitle }}</h1>
   <p>{{ settings.heroSubtitle }}</p>
   <a class="cta" href="{% if 'model' in publicTypes %}{{ localePrefix | safe }}/model{% else %}#inquiry{% endif %}">{{ settings.heroCta }}</a>
   <a class="cta ghost" href="#inquiry">Get a BOQ quote</a>
+  </div>
+  <figure class="hero-img"><img src="https://auraffe.com/yatai-library/d5313021e14bda8f6cb8.webp" alt="Aura FF&E hospitality furniture"></figure>
+  </div>
+  <div class="stats">
+    <div><strong>97+</strong><span>Hotels — verified 4 &amp; 5-star installations worldwide</span></div>
+    <div><strong>48 Hours</strong><span>Itemized BOQ benchmark quote &amp; value engineering</span></div>
+    <div><strong>Global Codes</strong><span>CA TB 117 · CAL 133 · BS 5852 · EN 1021 · CARB P2 · FSC</span></div>
+  </div>
+</section>
+
+<section class="section" style="padding-top:2.5rem;padding-bottom:0">
+  <div class="eyebrow">Selected hospitality brands delivered</div>
+  <div class="brands" style="margin-top:1.2rem">
+    <span>Marriott</span><span>Hilton</span><span>Sheraton</span><span>The Westin</span>
+    <span>Wyndham</span><span>Shangri-La</span><span>Oakwood</span>
+  </div>
 </section>
 
 {% if collections.project is defined and collections.project %}
 <section class="section">
-  <h2>Delivered projects</h2>
+  <div class="eyebrow">Verified global portfolio</div>
+  <h2>Selected hotel furniture projects</h2>
   <div class="grid">
     {% for e in collections.project %}
     <a class="card" href="{{ e.url | safe }}">
@@ -25,7 +43,8 @@
 
 {% if collections.model is defined and collections.model %}
 <section class="section alt">
-  <h2>Catalogue by space</h2>
+  <div class="eyebrow">The furniture catalogue</div>
+  <h2>Explore by space</h2>
   <div class="grid">
     {% for e in collections.model %}
     <a class="card" href="{{ e.url | safe }}">
@@ -41,9 +60,52 @@
 
 <div class="section">{{ homeSectionsHtml | safe }}</div>
 
+<section class="section dark">
+  <div class="eyebrow">The factory</div>
+  <h2>Inside the workshop</h2>
+  <div class="split">
+    <img src="https://auraffe.com/yatai-library/06daca2317a3bd8fd147.webp" alt="Inside the Aura FF&E workshop" loading="lazy">
+    <div>
+      <p>See where Aura FF&amp;E (Guangdong Yatai) builds loose hospitality furniture and fixed
+      architectural joinery under one coordinated quality standard.</p>
+      <h3>OEM manufacturing</h3>
+      <p>Already have drawings and specifications? We make your furniture to the approved details
+      and confirm finishes, hardware and samples with you before production.</p>
+      <h3>ODM design and manufacturing</h3>
+      <p>Start with your floor plans and design brief. We develop the furniture drawings, select
+      materials with you and prepare samples for approval.</p>
+    </div>
+  </div>
+</section>
+
+<section class="section">
+  <div class="eyebrow">Global hospitality compliance</div>
+  <h2>Engineered for regional standards</h2>
+  <div class="grid">
+    <div class="card"><h3>Fire &amp; Air-Quality</h3>
+      <p>CA TB 117-2013, NFPA 260, CAL 133 public-area specs and CARB Phase 2 / TSCA Title VI
+      compliant casegoods substrates.</p><span class="sku">Compliance</span></div>
+    <div class="card"><h3>PIP Fast-Track Delivery</h3>
+      <p>Floor-sequenced containers, room-numbered export labeling and low-VOC finishes that
+      minimize lost RevPAR during renovations.</p><span class="sku">Delivery</span></div>
+    <div class="card"><h3>Dual Units &amp; Brand Approval</h3>
+      <p>Shop drawings issued in inches and millimeters with 1:1 factory mock-up inspection for
+      Marriott, Hilton and Wyndham flags.</p><span class="sku">Approval</span></div>
+  </div>
+</section>
+
+<section class="section alt">
+  <div class="eyebrow">Our company</div>
+  <h2>About us</h2>
+  <p style="max-width:64ch;color:var(--muted)">Aura FF&amp;E is the international hospitality brand of
+  Guangdong Yatai Furniture Co., Ltd. — dual Zhongshan manufacturing bases for loose FF&amp;E and
+  fixed millwork, established 2013.</p>
+</section>
+
 {% if collections.guide is defined and collections.guide %}
 <section class="section">
-  <h2>FF&amp;E guides</h2>
+  <div class="eyebrow">Procurement &amp; engineering insights</div>
+  <h2>Hospitality FF&amp;E guides</h2>
   <div class="grid">
     {% for e in collections.guide %}
     <a class="card" href="{{ e.url | safe }}">
