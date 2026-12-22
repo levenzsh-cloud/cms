@@ -564,7 +564,10 @@ let mut dirs: Vec<PathBuf> = entries
 dirs.sort();
 for dir in dirs {
 let Ok(manifest_src) = std::fs::read_to_string(dir.join("plugin.json")) else { continue };
-let Ok(manifest) = serde_json::from_str::<Manifest>(&manifest_src) else { continue };
+let manifest = match serde_json::from_str::<Manifest>(&manifest_src) {
+Ok(m) => m,
+Err(e) => { eprintln!("[cms] 插件 manifest 解析失败 {}: {e}", dir.display()); continue; }
+};
 let entry = manifest.entry.clone().unwrap_or_else(|| "index.js".to_string());
 let Ok(code) = std::fs::read_to_string(dir.join(entry)) else { continue };
 self.register_sandbox_plugin(manifest, code, "sandbox");

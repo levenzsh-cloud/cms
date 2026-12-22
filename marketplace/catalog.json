@@ -1,14 +1,74 @@
 [
-  {"id":"acme.rss","name":"RSS 订阅","version":"1.0.0","publisher":"Lumen CMS 官方",
-   "description":"为已发布内容生成 RSS 2.0 订阅源，后台菜单 + 公开 /p/acme.rss/feed.xml",
-   "permissions":["content:read"],"source":"builtin","installedByDefault":true},
-  {"id":"acme.seo-audit","name":"SEO 审计","version":"1.0.0","publisher":"Lumen CMS 官方",
-   "description":"发布前 SEO 评分钩子 + 审计看板页","permissions":["content:read"],
-   "source":"builtin","installedByDefault":true},
-  {"id":"acme.inquiry","name":"询盘","version":"1.0.0","publisher":"Lumen CMS 官方",
-   "description":"外贸询盘看板、统计子菜单、设置页与 Dashboard 小部件",
-   "permissions":["inquiry:read","inquiry:write"],"source":"builtin","installedByDefault":true},
-  {"id":"acme.multilingual-check","name":"多语言覆盖检查","version":"1.0.0","publisher":"Lumen CMS 官方",
-   "description":"示例插件：覆盖率统计 + AI 译稿待审（只读能力，译稿不直接改内容）",
-   "permissions":["content:read","ai:generate"],"source":"example","installedByDefault":false}
+  {
+    "id": "acme.rss",
+    "name": "RSS 订阅",
+    "version": "1.0.0",
+    "publisher": "Lumen CMS 官方",
+    "description": "为已发布内容生成 RSS 2.0 订阅源，后台菜单 + 公开 /p/acme.rss/feed.xml",
+    "permissions": [
+      "content:read"
+    ],
+    "source": "builtin",
+    "installedByDefault": true
+  },
+  {
+    "id": "acme.seo-audit",
+    "name": "SEO 审计",
+    "version": "1.0.0",
+    "publisher": "Lumen CMS 官方",
+    "description": "发布前 SEO 评分钩子 + 审计看板页",
+    "permissions": [
+      "content:read"
+    ],
+    "source": "builtin",
+    "installedByDefault": true
+  },
+  {
+    "id": "acme.inquiry",
+    "name": "询盘",
+    "version": "1.0.0",
+    "publisher": "Lumen CMS 官方",
+    "description": "外贸询盘看板、统计子菜单、设置页与 Dashboard 小部件",
+    "permissions": [
+      "inquiry:read",
+      "inquiry:write"
+    ],
+    "source": "builtin",
+    "installedByDefault": true
+  },
+  {
+    "id": "acme.multilingual-check",
+    "name": "多语言覆盖检查",
+    "version": "1.0.0",
+    "publisher": "Lumen CMS 官方",
+    "description": "示例插件：覆盖率统计 + AI 译稿待审（只读能力，译稿不直接改内容）",
+    "permissions": [
+      "content:read",
+      "ai:generate"
+    ],
+    "source": "example",
+    "installedByDefault": false
+  },
+  {
+    "id": "acme.cta-blocks",
+    "name": "CTA 区块包",
+    "version": "1.0.0",
+    "publisher": "Lumen CMS 官方",
+    "description": "询盘 CTA、价格卡区块 + 品牌色/WhatsApp 字段类型，编辑器一键插入",
+    "permissions": [],
+    "source": "builtin",
+    "installedByDefault": true
+  },
+  {
+    "id": "acme.announcement",
+    "name": "公告栏",
+    "version": "1.0.0",
+    "publisher": "Lumen CMS 官方",
+    "description": "站点公告管理：设置文案/链接/开关，Dashboard 小部件预览",
+    "permissions": [
+      "content:read"
+    ],
+    "source": "builtin",
+    "installedByDefault": true
+  }
 ]

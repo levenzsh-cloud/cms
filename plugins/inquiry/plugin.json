@@ -114,7 +114,7 @@
     "menus": [
       {
         "id": "inquiry",
-        "label": "询盘",
+        "label": "询盘管理",
         "icon": "inbox",
         "section": "内容",
         "order": 50,

@@ -21,6 +21,36 @@ const SITE = 'default';
 const apiBase = `/admin-api/v1/sites/${SITE}`;
 
 function token() { return localStorage.getItem('cms-token') || ''; }
+// 后台界面语言：zh / en，localStorage 持久化，侧边栏底部切换
+const UI_LANG = () => localStorage.getItem('cms-ui-lang') || 'zh';
+const EN: Record<string, string> = {
+    '概览': 'Overview', '内容': 'Content', 'AI 与接入': 'AI & Access', '站点': 'Site',
+    '数据与归因': 'Analytics', '多语言': 'Languages', '媒体库': 'Media',
+    '内容模型': 'Content Models', 'AI 服务商': 'AI Providers', '插件': 'Plugins',
+    '插件市场': 'Marketplace', '变更审核': 'Change Review', '知识检索': 'Knowledge',
+    '外部 MCP': 'External MCP', '表单': 'Forms', '外观': 'Appearance',
+    '运维': 'Operations', '站点设置': 'Site Settings', '团队': 'Team', '账号': 'Account',
+    '文章': 'Articles', '产品': 'Products', '作者': 'Authors', '询盘': 'Inquiries',
+    '询盘管理': 'Inquiry Manager', '询盘统计': 'Inquiry Stats', '设置': 'Settings',
+    'RSS 订阅': 'RSS Feed', 'SEO 审计': 'SEO Audit', '搜索…': 'Search…',
+    'AI 原生 · 插件沙箱': 'AI-native · Sandboxed plugins',
+    '欢迎回来': 'Welcome back', '你的内容': 'Your content', '最近活动': 'Recent activity',
+    '内容模型数': 'Content models', '媒体资产': 'Media assets', '新建': 'New',
+    '保存草稿': 'Save draft', '发布': 'Publish', '重新发布': 'Republish',
+    '已发布': 'Published', '草稿': 'Draft', '全部': 'All', '回收站': 'Trash',
+    '编辑': 'Edit', '删除': 'Delete', '保存': 'Save', '取消': 'Cancel',
+    '语言版本': 'Languages', 'AI 翻译': 'AI Translate',
+    '内容、媒体与 AI Agent 的运行概览。': 'Content, media and AI agents at a glance.',
+    '系统运行正常': 'All systems operational',
+    'AI instruction 覆盖率': 'AI instruction coverage', 'Agent 接入': 'Agent access',
+    '管理 Agent 访问': 'Manage agent access', '进入集合浏览条目，或编辑单例页面。':
+    'Browse a collection or edit a singleton page.', '管理模型 →': 'Manage models →',
+    '集合': 'Collection', '单例': 'Singleton', '团队与 AI Agent 的最新操作。':
+    'Latest updates from your team and AI agents.', '图片 / 文件 / 视频': 'Images / files / video',
+    '全部字段已标注': 'All fields annotated',
+};
+const t = (zh: string) => (UI_LANG() === 'en' ? (EN[zh] || zh) : zh);
+
 
 function csrfToken() {
     return document.cookie.split(';').map((p) => p.trim())
@@ -588,11 +618,11 @@ function Dashboard({ schema, composition, role, go, notify }: Json) {
     return <div className="space-y-6">
         <div className="flex flex-wrap items-end justify-between gap-3">
             <div>
-                <h1 className="text-[26px] font-semibold tracking-tight">欢迎回来</h1>
+                <h1 className="text-[26px] font-semibold tracking-tight">{t('欢迎回来')}</h1>
                 <p className="mt-1 text-sm text-muted-foreground">
                     内容、媒体与 AI Agent 的运行概览。
                     <span className="ml-2 inline-flex items-center gap-1.5">
-                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />系统运行正常</span>
+                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />{t('系统运行正常')}</span>
                 </p>
             </div>
             {(schema?.postTypes || []).filter((pt: Json) => pt.kind === 'collection').slice(0, 1)
@@ -613,7 +643,7 @@ function Dashboard({ schema, composition, role, go, notify }: Json) {
                             <div className="h-full rounded-full bg-primary transition-all" style={{ width: `${Math.round(cov.ratio * 100)}%` }} />
                         </div>)}
                     {st.label === 'Agent 接入' && (
-                        <Btn className="mt-3" onClick={() => go('agents')}>管理 Agent 访问</Btn>)}
+                        <Btn className="mt-3" onClick={() => go('agents')}>{t('管理 Agent 访问')}</Btn>)}
                 </div>
             ))}
         </div>
@@ -630,11 +660,11 @@ function Dashboard({ schema, composition, role, go, notify }: Json) {
         <div>
             <div className="mb-3 flex items-end justify-between">
                 <div>
-                    <h2 className="text-base font-semibold tracking-tight">你的内容</h2>
-                    <p className="mt-0.5 text-sm text-muted-foreground">进入集合浏览条目，或编辑单例页面。</p>
+                    <h2 className="text-base font-semibold tracking-tight">{t('你的内容')}</h2>
+                    <p className="mt-0.5 text-sm text-muted-foreground">{t('进入集合浏览条目，或编辑单例页面。')}</p>
                 </div>
                 <button type="button" className="text-sm text-muted-foreground hover:text-foreground"
-                    onClick={() => go('schema')}>管理模型 →</button>
+                    onClick={() => go('schema')}>{t('管理模型 →')}</button>
             </div>
             <div className="divide-y overflow-hidden rounded-xl border bg-card shadow-sm">
                 {(schema?.postTypes || []).map((pt: Json) => (
@@ -644,7 +674,7 @@ function Dashboard({ schema, composition, role, go, notify }: Json) {
                         <div className="min-w-0 flex-1">
                             <div className="font-medium">{pt.pluralName}
                                 <Badge variant="secondary" className="ml-2">
-                                    {pt.kind === 'singleton' ? '单例' : '集合'}</Badge></div>
+                                    {pt.kind === 'singleton' ? t('单例') : t('集合')}</Badge></div>
                             <div className="truncate text-xs text-muted-foreground">
                                 {pt.instruction || `${pt.slug} · ${pt.fields?.length} 个字段`}</div>
                         </div>
@@ -668,8 +698,8 @@ function Dashboard({ schema, composition, role, go, notify }: Json) {
             </div>
         </div>
         <div className={card}>
-            <h2 className="mb-1 text-base font-semibold tracking-tight">最近活动</h2>
-            <p className="mb-3 text-sm text-muted-foreground">团队与 AI Agent 的最新操作。</p>
+            <h2 className="mb-1 text-base font-semibold tracking-tight">{t('最近活动')}</h2>
+            <p className="mb-3 text-sm text-muted-foreground">{t('团队与 AI Agent 的最新操作。')}</p>
             <ul className="text-sm">
                 {audit.slice(0, 8).map((a: Json) => <li key={a.id} className="flex items-center justify-between gap-4 border-b py-2.5 last:border-0">
                     <span className="flex min-w-0 items-center gap-2.5">
@@ -3560,7 +3590,9 @@ export default function Admin(props: Json) {
 
     const role = user?.role === 'owner' ? 'admin' : (user?.role || 'viewer');
     const navSections: { label: string; items: { view: string; label: string; icon: Json }[] }[] = useMemo(() => {
-        const content = (schema?.postTypes || []).map((pt: Json) => ({
+        const content = (schema?.postTypes || [])
+            .filter((pt: Json) => pt.slug !== 'site_settings')
+            .map((pt: Json) => ({
             view: pt.kind === 'singleton' ? `singleton:${pt.slug}` : `content:${pt.slug}`,
             label: pt.pluralName, icon: FileText,
         }));
@@ -3686,21 +3718,21 @@ export default function Admin(props: Json) {
                     </div>
                     <div className="min-w-0">
                         <div className="truncate text-[15px] font-semibold tracking-tight">Lumen CMS</div>
-                        <div className="truncate text-xs text-muted-foreground">AI 原生 · 插件沙箱</div>
+                        <div className="truncate text-xs text-muted-foreground">{t('AI 原生 · 插件沙箱')}</div>
                     </div>
                 </div>
                 <div className="px-3 pb-2">
                     <button onClick={() => setPalette(true)}
                         className="flex h-9 w-full items-center gap-2 rounded-md border bg-background/60 px-3 text-sm text-muted-foreground shadow-xs transition-colors hover:bg-accent hover:text-foreground">
                         <Search className="size-4" />
-                        <span className="flex-1 text-left">搜索…</span>
+                        <span className="flex-1 text-left">{t('搜索…')}</span>
                         <kbd className="pointer-events-none inline-flex h-5 items-center gap-1 rounded border bg-muted px-1.5 font-mono text-[10px] font-medium">⌘K</kbd>
                     </button>
                 </div>
                 <nav className="flex-1 overflow-y-auto px-3 pb-4">
                     {mergedSections.map((sec) => (
                         <div key={sec.label} className="mt-4 first:mt-2">
-                            <div className="px-2 pb-1.5 text-[11px] font-medium tracking-wider text-muted-foreground/80 uppercase">{sec.label}</div>
+                            <div className="px-2 pb-1.5 text-[11px] font-medium tracking-wider text-muted-foreground/80 uppercase">{t(sec.label)}</div>
                             <div className="space-y-0.5">
                                 {sec.items.map((it) => {
                                     const Icon = it.icon;
@@ -3710,7 +3742,7 @@ export default function Admin(props: Json) {
                                             ? 'bg-sidebar-accent font-medium text-sidebar-accent-foreground shadow-[inset_0_0_0_1px_var(--sidebar-border)]'
                                             : 'text-foreground/70 hover:bg-sidebar-accent/60 hover:text-foreground'}`}>
                                         <Icon className={`size-4 shrink-0 ${active ? 'text-primary' : 'text-muted-foreground'}`} />
-                                        <span className="truncate">{it.label}</span>
+                                        <span className="truncate">{t(it.label)}</span>
                                     </button>;
                                 })}
                             </div>
@@ -3728,6 +3760,14 @@ export default function Admin(props: Json) {
                         <div className="truncate text-sm font-medium">{user.displayName || user.email}</div>
                         <div className="truncate text-xs text-muted-foreground">{user.email} · {user.role}</div>
                     </div>
+                    <button aria-label="Switch admin language" title="中文 / English"
+                        onClick={() => {
+                            localStorage.setItem('cms-ui-lang', UI_LANG() === 'en' ? 'zh' : 'en');
+                            location.reload();
+                        }}
+                        className="flex h-8 items-center justify-center rounded-md px-1.5 text-xs font-semibold text-muted-foreground transition-colors hover:bg-accent hover:text-foreground">
+                        {UI_LANG() === 'en' ? '中文' : 'EN'}
+                    </button>
                     <button aria-label="切换深色模式" onClick={() => setDark(!dark)}
                         className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground">
                         {dark ? <Sun className="size-4" /> : <Moon className="size-4" />}
@@ -3747,7 +3787,7 @@ export default function Admin(props: Json) {
             </main>
         </div>
         <CommandPalette open={palette} onOpenChange={setPalette}
-            items={nav.map((it) => ({ value: it.view, label: it.label, icon: <it.icon className="size-4" /> }))}
+            items={nav.map((it) => ({ value: it.view, label: t(it.label), icon: <it.icon className="size-4" /> }))}
             onRun={(it: Json) => setView(it.value)} />
         <Toasts />
     </div>;

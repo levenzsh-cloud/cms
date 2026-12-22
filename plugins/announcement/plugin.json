@@ -1,0 +1,98 @@
+{
+  "id": "acme.announcement",
+  "name": "公告栏",
+  "version": "1.0.0",
+  "entry": "index.js",
+  "permissions": [
+    "content:read"
+  ],
+  "provides": [],
+  "requires": [],
+  "contributes": {
+    "tools": [
+      {
+        "name": "announcement.status",
+        "cap": "content:read",
+        "risk": "read",
+        "description": "读取当前公告设置"
+      }
+    ],
+    "menus": [
+      {
+        "id": "announcement",
+        "label": "公告栏",
+        "icon": "megaphone",
+        "section": "站点",
+        "order": 60,
+        "page": "announcement-home"
+      }
+    ],
+    "settings": {
+      "fields": [
+        {
+          "key": "enabled",
+          "label": "启用公告",
+          "type": "boolean",
+          "default": false
+        },
+        {
+          "key": "text",
+          "label": "公告文案",
+          "type": "string",
+          "default": ""
+        },
+        {
+          "key": "link",
+          "label": "链接",
+          "type": "string",
+          "default": ""
+        }
+      ]
+    },
+    "widgets": [
+      {
+        "id": "announcement-preview",
+        "title": "站点公告",
+        "page": "announcement-home",
+        "order": 30
+      }
+    ],
+    "pages": [
+      {
+        "schemaVersion": 1,
+        "id": "announcement-home",
+        "title": "公告栏",
+        "slot": "admin.page",
+        "data": {
+          "status": {
+            "query": "announcement.status",
+            "params": {}
+          }
+        },
+        "layout": {
+          "type": "stack",
+          "gap": "md",
+          "children": [
+            {
+              "type": "alert",
+              "value": "在「公告栏 → 设置」里编辑文案与开关；启用后前台主题可读取 announcement.status 展示。"
+            },
+            {
+              "type": "stat-row",
+              "items": [
+                {
+                  "label": "状态",
+                  "value": "$data.status.state"
+                },
+                {
+                  "label": "文案",
+                  "value": "$data.status.text"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="column">
+  <div class="kicker">Archive</div>
+  <h1 class="page-title">{{ heading }}</h1>
+  {% for e in entries %}
+  <article class="post-row">
+    <h2><a href="{{ e.url | safe }}">{{ e.title }}</a></h2>
+    <p>{{ e.excerpt }}</p>
+    {% if e.sku %}<span class="sku">{{ e.sku }}</span>{% endif %}
+  </article>
+  {% else %}
+  <p class="empty">No content yet.</p>
+  {% endfor %}
+</div>
+{% endblock %}
