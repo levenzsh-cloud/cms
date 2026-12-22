@@ -13,7 +13,7 @@ pub fn themes_dir() -> PathBuf {
     if let Ok(d) = std::env::var("CMS_THEMES_DIR") {
         return PathBuf::from(d);
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("themes")
+    crate::cms::workspace_root().join("themes")
 }
 
 pub fn list_themes() -> Vec<Json> {

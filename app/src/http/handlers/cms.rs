@@ -154,7 +154,26 @@ pub async fn plane(request: Request) -> Response {
         }
     }
     let body: Value = request.json().unwrap_or_else(|_| json!({}));
-    let token = request.bearer_token().unwrap_or("").to_string();
+    // 会话：Bearer 优先（API/Agent），否则 HttpOnly Cookie（后台浏览器）
+    let cookie_header = request.header("cookie").unwrap_or("").to_string();
+    let cookie_val = |name: &str| cookie_header.split(';')
+        .filter_map(|p| p.trim().split_once('='))
+        .find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
+    let bearer = request.bearer_token().unwrap_or("").to_string();
+    let via_cookie = bearer.is_empty() && cookie_val("cms-session").is_some();
+    let token = if bearer.is_empty() {
+        cookie_val("cms-session").unwrap_or_default()
+    } else { bearer };
+    // CSRF：Cookie 鉴权的写请求必须带双提交 token（Bearer 不受影响）
+    if via_cookie && method != "GET" && path.starts_with("/admin-api/") {
+        let csrf_cookie = cookie_val("cms-csrf").unwrap_or_default();
+        let csrf_header = request.header("x-csrf-token").unwrap_or("");
+        if csrf_cookie.is_empty() || csrf_cookie != csrf_header {
+            return (StatusCode::FORBIDDEN,
+                Json(json!({"error": {"code": "csrf_failed",
+                    "message": "CSRF 校验失败，请刷新页面重试"}}))).into_response();
+        }
+    }
     let cms = cms();
     let mut auth = crate::full::authenticate(&cms, &token);
     if auth.user.is_none() && auth.api_key.is_none() {
@@ -173,10 +192,27 @@ pub async fn plane(request: Request) -> Response {
     let resp = crate::full::dispatch(&cms, &method, &path, &query, &body, &auth,
                                      idem.as_deref()).await;
     let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::OK);
-    match resp.text {
+    // 登录类响应下发 HttpOnly 会话 Cookie + CSRF 双提交 Cookie
+    let session_token = resp.body["token"].as_str().unwrap_or("").to_string();
+    let mut response = match resp.text {
         Some((ct, text)) => (status, text.with_header("content-type", ct)).into_response(),
         None => (status, Json(resp.body)).into_response(),
+    };
+    if !session_token.is_empty() {
+        let csrf = crate::full::rand_hex(16);
+        let secure = std::env::var("CMS_COOKIE_SECURE").as_deref() == Ok("1");
+        response = response
+            .with_cookie(laravel::cookie::Cookie::new("cms-session", session_token)
+                .path("/").http_only(true).secure(secure).forever())
+            .with_cookie(laravel::cookie::Cookie::new("cms-csrf", csrf)
+                .path("/").http_only(false).secure(secure).forever());
     }
+    if path.ends_with("/auth/logout") {
+        response = response
+            .without_cookie(laravel::cookie::Cookie::new("cms-session", "").path("/"))
+            .without_cookie(laravel::cookie::Cookie::new("cms-csrf", "").path("/"));
+    }
+    response
 }
 
 /// 插件路由：/p/{pluginId}/{path} → 插件工具（WordPress register_rest_route 等价物）。
@@ -267,8 +303,8 @@ pub async fn build_asset(request: Request) -> Response {
     if name.contains("..") || name.starts_with('/') {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
-    let file = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("public").join("build").join(name);
+    let file = crate::cms::workspace_root()
+        .join("app").join("public").join("build").join(name);
     match std::fs::read(&file) {
         Ok(bytes) => {
             let ct = match name.rsplit('.').next().unwrap_or("") {

@@ -257,7 +257,7 @@ pub fn ensure_db(db: &mut Json) {
     db["sites"] = json!([{
         "id": 1, "slug": "default", "name": "默认站点", "baseUrl": "http://localhost:8000",
         "timezone": "Asia/Shanghai", "defaultLocale": "zh-CN", "locales": ["zh-CN", "en"],
-        "instruction": "面向外贸企业的独立站内容：产品、文章、询盘转化。",
+        "instruction": "站点内容：文章、产品、页面与转化。",
         "agentWritesPaused": false, "deletedAt": null, "visibility": default_visibility(),
         "createdAt": t
     }]);
@@ -299,17 +299,17 @@ pub fn ensure_db(db: &mut Json) {
     ];
     product_fields[2]["unique"] = json!(true);
     product_fields[7]["constraints"] = json!({"options": [
-        {"value": "chair", "label": "人体工学椅", "instruction": ""},
-        {"value": "desk", "label": "升降桌", "instruction": ""},
+        {"value": "chair", "label": "家具", "instruction": ""},
+        {"value": "desk", "label": "办公", "instruction": ""},
         {"value": "accessory", "label": "配件", "instruction": ""}]});
     db["postTypes"] = json!([
         {"id": 21, "siteSlug": "default", "slug": "article", "singularName": "文章", "pluralName": "文章",
-         "kind": "collection", "instruction": "行业洞察与获客内容", "displayField": "title",
+         "kind": "collection", "instruction": "博客与资讯内容", "displayField": "title",
          "slugSourceField": "title", "urlTemplate": "/article/{slug}",
          "capabilities": {"draft": true, "publish": true, "schedule": true, "delete": true, "localize": true},
          "fields": article_fields},
         {"id": 22, "siteSlug": "default", "slug": "product", "singularName": "产品", "pluralName": "产品",
-         "kind": "collection", "instruction": "外贸产品目录", "displayField": "title",
+         "kind": "collection", "instruction": "产品目录", "displayField": "title",
          "slugSourceField": "title", "urlTemplate": "/product/{slug}",
          "capabilities": {"draft": true, "publish": true, "schedule": true, "delete": true, "localize": true},
          "fields": product_fields},
@@ -364,10 +364,10 @@ pub fn ensure_db(db: &mut Json) {
     }));
     db["entries"] = json!(entries);
     db["media"] = json!([
-        {"id": 61, "siteSlug": "default", "filename": "atlas-x1.svg", "mimeType": "image/svg+xml",
+        {"id": 61, "siteSlug": "default", "filename": "sample-product.svg", "mimeType": "image/svg+xml",
          "kind": "image", "byteSize": 412, "width": 1200, "height": 800,
-         "url": "", "dataUrl": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1200' height='800'%3E%3Crect width='1200' height='800' fill='%231e293b'/%3E%3Ctext x='60' y='420' font-size='72' fill='%23fff'%3EATLAS X1%3C/text%3E%3C/svg%3E",
-         "alt": "ATLAS X1 人体工学椅", "caption": "", "title": "ATLAS X1", "credit": "",
+         "url": "", "dataUrl": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1200' height='800'%3E%3Crect width='1200' height='800' fill='%231e293b'/%3E%3Ctext x='60' y='420' font-size='72' fill='%23fff'%3E示例产品%3C/text%3E%3C/svg%3E",
+         "alt": "示例产品图", "caption": "", "title": "示例产品", "credit": "",
          "focalPoint": {"x": 0.5, "y": 0.5}, "sha256": sha256_hex("atlas-x1"),
          "createdAt": t, "createdBy": "system"}
     ]);
@@ -687,7 +687,7 @@ pub fn media_dir() -> std::path::PathBuf {
     if let Ok(d) = std::env::var("CMS_MEDIA_DIR") {
         return std::path::PathBuf::from(d);
     }
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("storage/media")
+    crate::cms::workspace_root().join("app/storage/media")
 }
 
 fn base64_decode(input: &str) -> Option<Vec<u8>> {
@@ -2980,6 +2980,31 @@ async fn admin(
             audit(&mut db, &auth.actor, "plugin.settings", id, "");
             return ok(json!({"plugin": id, "values": db["kv"][id]["settings"]}));
         }
+        ("GET", [p]) if p == "backup" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            let db = cms.db.lock().unwrap();
+            let mut snapshot = db.clone();
+            // 会话不进备份；其余（内容/用户哈希/设置/插件）全量导出
+            snapshot["sessions"] = json!([]);
+            return ok(json!({
+                "format": "lumen-cms-backup", "version": 1,
+                "exportedAt": now(), "db": snapshot,
+                "note": "媒体文件本体不在备份内（S3/磁盘目录需单独同步）；含用户密码哈希与 AI 密钥，请妥善保管",
+            }));
+        }
+        ("POST", [p, a]) if p == "backup" && a == "restore" => {
+            if let Err(r) = auth.require("site:manage") { return r; }
+            if body["format"] != "lumen-cms-backup" || body["db"].is_null() {
+                return fail(422, "validation_failed", "不是有效的 Lumen CMS 备份文件");
+            }
+            let mut db = cms.db.lock().unwrap();
+            let sessions = db["sessions"].clone();
+            *db = body["db"].clone();
+            db["sessions"] = sessions;
+            audit(&mut db, &auth.actor, "backup.restore", "", "");
+            drop(db); cms.save();
+            return ok(json!({"ok": true, "note": "已恢复，刷新后台查看；插件/主题变更需重启服务"}));
+        }
         ("GET", [p]) if p == "forms" => {
             let db = cms.db.lock().unwrap();
             let forms = db["forms"].as_array().cloned().unwrap_or_default();
@@ -3571,7 +3596,7 @@ async fn admin(
             let (seo, source_kind) = if let Some(provider) = provider {
                 let messages = json!([
                     {"role": "system", "content": format!(
-                        "你是外贸站 SEO/GEO 专家。用 {locale} 为内容生成：title（≤60字）、description（50-160字，含核心卖点与数据）、faq（3-5 条真实买家问题，答案具体含数据）。只输出 JSON {{\"title\":.. \"description\":.. \"faq\":[{{\"q\":.. \"a\":..}}]}}。")},
+                        "你是网站 SEO/GEO 专家。用 {locale} 为内容生成：title（≤60字）、description（50-160字，含核心卖点与数据）、faq（3-5 条真实用户问题，答案具体含数据）。只输出 JSON {{\"title\":.. \"description\":.. \"faq\":[{{\"q\":.. \"a\":..}}]}}。")},
                     {"role": "user", "content": format!("标题：{title}\n正文：{}", body_text.chars().take(3000).collect::<String>())}]);
                 match crate::ai::chat(&provider, &messages).await {
                     Ok(r) => {
@@ -3704,7 +3729,7 @@ async fn admin(
                 let alt = if let Some(provider) = &provider {
                     let messages = json!([
                         {"role": "system", "content":
-                            "为外贸站图片写一句简洁的 alt 文本（≤30字，含产品关键词，不堆砌）。只输出 alt 本身。"},
+                            "为网站图片写一句简洁的 alt 文本（≤30字，含产品关键词，不堆砌）。只输出 alt 本身。"},
                         {"role": "user", "content":
                             format!("文件名：{filename} 标题：{title}")}]);
                     match crate::ai::chat(provider, &messages).await {
@@ -3782,7 +3807,7 @@ async fn admin(
                 } else { String::new() };
                 let messages = json!([
                     {"role": "system", "content": format!(
-                        "你是外贸网站专业译者。把 JSON 中每个字段的值翻译为 {target}，保持 HTML 标签与结构不变，品牌名/型号/SKU 不译。{glossary_note}只输出翻译后的 JSON 对象，不要解释。")},
+                        "你是网站内容专业译者。把 JSON 中每个字段的值翻译为 {target}，保持 HTML 标签与结构不变，品牌名/型号/SKU 不译。{glossary_note}只输出翻译后的 JSON 对象，不要解释。")},
                     {"role": "user", "content": payload.to_string()}]);
                 match crate::ai::chat(&provider, &messages).await {
                     Ok(r) => {

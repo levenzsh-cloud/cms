@@ -22,7 +22,10 @@ pub fn cms() -> Arc<Cms> {
 CMS.get_or_init(|| Arc::new(Cms::init())).clone()
 }
 
-fn workspace_root() -> PathBuf {
+pub fn workspace_root() -> PathBuf {
+if let Ok(r) = std::env::var("CMS_ROOT") {
+return PathBuf::from(r);
+}
 // app/ 的上一级即 workspace 根（plugins/、target/ 在此）
 PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 .parent()

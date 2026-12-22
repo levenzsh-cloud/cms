@@ -1,0 +1,18 @@
+services:
+  lumen-cms:
+    build: .
+    image: lumen-cms:latest
+    ports:
+      - "8000:8000"
+    volumes:
+      - lumen-data:/data
+    environment:
+      # 首次安装保护（可选）：设置后 setup 需带此 token
+      # CMS_SETUP_TOKEN: change-me
+      # AI 服务商（可选，也可在后台配置）
+      # AI_BASE_URL: https://api.deepseek.com/v1
+      # AI_API_KEY: sk-...
+      # AI_MODEL: deepseek-chat
+    restart: unless-stopped
+volumes:
+  lumen-data:

@@ -22,10 +22,19 @@ const apiBase = `/admin-api/v1/sites/${SITE}`;
 
 function token() { return localStorage.getItem('cms-token') || ''; }
 
+function csrfToken() {
+    return document.cookie.split(';').map((p) => p.trim())
+        .find((p) => p.startsWith('cms-csrf='))?.slice(9) || '';
+}
 async function api(path: string, opts: Json = {}): Promise<Json> {
+    // 会话走 HttpOnly Cookie；写请求带 CSRF 双提交头。旧 localStorage token 仅作兼容回退。
+    const legacy = token();
     const r = await fetch(path, {
         method: opts.method || 'GET',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${token()}`, ...(opts.headers || {}) },
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json',
+            ...(legacy ? { authorization: `Bearer ${legacy}` } : {}),
+            'x-csrf-token': csrfToken(), ...(opts.headers || {}) },
         body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
     });
     const text = await r.text();
@@ -941,6 +950,7 @@ function EntryEditor({ pt, entryId, components, go, notify }: Json) {
     const [message, setMessage] = useState('');
     const [versions, setVersions] = useState<Json[]>([]);
     const [newLocale, setNewLocale] = useState('');
+    const [scheduleAt, setScheduleAt] = useState('');
     const [showVersions, setShowVersions] = useState(false);
     const load = useCallback(async () => {
         if (isSingleton) {
@@ -965,10 +975,10 @@ function EntryEditor({ pt, entryId, components, go, notify }: Json) {
                 e = await api(`${apiBase}/collections/${pt.slug}/entries/${entryId}`,
                     { method: 'PATCH', body: { data, slug, message, expectedVersion: entry?.version } });
                 if (then) e = await api(`${apiBase}/collections/${pt.slug}/entries/${entryId}/${then}`,
-                    { method: 'POST', body: then === 'schedule' ? { scheduledAt: Math.floor(Date.now() / 1000) + 3600 } : {} });
+                    { method: 'POST', body: then === 'schedule' ? { scheduledAt: scheduleAt ? Math.floor(new Date(scheduleAt).getTime() / 1000) : Math.floor(Date.now() / 1000) + 3600 } : {} });
             }
             setEntry(e); setData(e.draftData || data);
-            notify(then === 'publish' ? '已发布' : then === 'schedule' ? '已定时（1 小时后）' : '草稿已保存');
+            notify(then === 'publish' ? '已发布' : then === 'schedule' ? `已定时（${scheduleAt ? new Date(scheduleAt).toLocaleString() : '1 小时后'}）` : '草稿已保存');
             return e;
         } catch (e: Json) { notify(e.message); }
     };
@@ -1033,31 +1043,52 @@ function EntryEditor({ pt, entryId, components, go, notify }: Json) {
                     <LocaleSwitcher pt={pt} entry={entry} go={go} notify={notify} />}
                 <div className={card}>
                     <h3 className="mb-3 font-semibold">发布</h3>
-                    {entry && <div className="mb-3 space-y-1 text-sm text-muted-foreground">
-                        <div>状态：{statusBadge(entry.status || 'draft')}</div>
-                        <div>版本：v{entry.version ?? 0} · ETag {entry.etag}</div>
-                        <div>更新时间：{fmtTime(entry.updatedAt)}</div>
-                        <div>发布时间：{fmtTime(entry.publishedAt)}</div>
-                        {entry.hasUnpublishedChanges && <div className="text-amber-600">有未发布修改</div>}
+                    {entry && <dl className="mb-4 space-y-2 text-sm">
+                        {[['状态', statusBadge(entry.status || 'draft')],
+                            ['版本', `v${entry.version ?? 0}`],
+                            ['更新', <span title={fmtTime(entry.updatedAt)}>{relTime(entry.updatedAt)}</span>],
+                            ['发布', entry.publishedAt
+                                ? <span title={fmtTime(entry.publishedAt)}>{relTime(entry.publishedAt)}</span> : '—'],
+                            ...(entry.scheduledAt ? [['定时', fmtTime(entry.scheduledAt)]] : []),
+                            ['ETag', <span className="font-mono text-xs">{entry.etag}</span>],
+                        ].map(([k, v]: Json) => <div key={k} className="flex items-center justify-between gap-3">
+                            <dt className="text-muted-foreground">{k}</dt><dd className="font-medium">{v}</dd>
+                        </div>)}
+                        {entry.hasUnpublishedChanges &&
+                            <div className="rounded-lg bg-amber-50 px-3 py-2 text-amber-700 dark:bg-amber-950 dark:text-amber-300">
+                                有未发布修改，重新发布后生效</div>}
+                    </dl>}
+                    {!isSingleton && <div className="space-y-2">
+                        <label className={label}>定时发布</label>
+                        <div className="flex gap-2">
+                            <input type="datetime-local" aria-label="定时发布时间" value={scheduleAt}
+                                onChange={(e) => setScheduleAt(e.target.value)}
+                                className="h-9 min-w-0 flex-1 rounded-md border bg-background px-2 text-sm" />
+                            <Btn onClick={() => save('schedule')}>定时</Btn>
+                        </div>
+                        {!isNew && <div className="divide-y pt-1">
+                            {[['生成预览链接', preview],
+                                ['版本历史', loadVersions],
+                                ['下线', () => transition('unpublish')],
+                                ['归档', () => transition('archive')],
+                            ].map(([t, fn]: Json) => <button key={t} type="button" onClick={fn}
+                                className="flex w-full items-center justify-between py-2 text-left text-sm hover:text-primary">
+                                {t}<span className="text-muted-foreground">→</span></button>)}
+                            <button type="button" onClick={async () => {
+                                if (!confirm('移入回收站？')) return;
+                                await api(`${apiBase}/collections/${pt.slug}/entries/${entryId}`, { method: 'DELETE' });
+                                notify('已移入回收站'); go(`content:${pt.slug}`);
+                            }} className="flex w-full items-center justify-between py-2 text-left text-sm text-red-600">
+                                移入回收站<span>→</span></button>
+                        </div>}
                     </div>}
-                    <div className="flex flex-col gap-2">
-                        {!isSingleton && <>
-                            <Btn onClick={() => save('schedule')}>定时发布（+1h）</Btn>
-                            {!isNew && <>
-                                <Btn onClick={() => transition('unpublish')}>下线</Btn>
-                                <Btn onClick={() => transition('archive')}>归档</Btn>
-                                <Btn onClick={preview}>生成预览链接</Btn>
-                                <Btn onClick={loadVersions}>版本历史</Btn>
-                                <Btn variant="danger" onClick={async () => {
-                                    await api(`${apiBase}/collections/${pt.slug}/entries/${entryId}`, { method: 'DELETE' });
-                                    notify('已移入回收站'); go(`content:${pt.slug}`);
-                                }}>移入回收站</Btn>
-                            </>}
-                        </>}
-                    </div>
                 </div>
                 {entry?.publishedData && <div className={card}>
-                    <h3 className="mb-2 font-semibold">草稿 vs 线上</h3>
+                    <h3 className="mb-2 font-semibold">草稿 vs 线上
+                        {(() => { const n = Object.keys({ ...entry.publishedData, ...data })
+                            .filter((k) => JSON.stringify(entry.publishedData[k]) !== JSON.stringify(data[k])).length;
+                            return n > 0 ? <Badge variant="secondary" className="ml-2">{n} 处不同</Badge> : null; })()}
+                    </h3>
                     <ul className="space-y-1 text-xs">
                         {Object.keys({ ...entry.publishedData, ...data }).filter((k) =>
                             JSON.stringify(entry.publishedData[k]) !== JSON.stringify(data[k]))
@@ -1215,8 +1246,21 @@ async function loadComposition() {
 const FIELD_TYPES = ['string', 'text', 'slug', 'rich_html', 'number', 'boolean', 'date', 'datetime',
     'time', 'url', 'select', 'reference', 'image', 'audio', 'video', 'file', 'object', 'list', 'json'];
 
+const FIELD_TYPE_LABEL: Json = {
+    string: '短文本', text: '长文本', slug: 'Slug', rich_html: '富文本', number: '数字',
+    boolean: '布尔', date: '日期', datetime: '日期时间', time: '时间', url: '链接',
+    select: '下拉选择', reference: '引用', image: '图片', audio: '音频', video: '视频',
+    file: '文件', object: '对象', list: '列表', json: 'JSON',
+};
+const FIELD_TYPE_GLYPH: Json = {
+    string: 'T', text: '≡', slug: '/', rich_html: '¶', number: '#', boolean: '◉',
+    date: '▦', datetime: '▦', time: '◷', url: '↗', select: '▾', reference: '⇄',
+    image: '▣', audio: '♪', video: '▶', file: '▤', object: '{}', list: '☰', json: '{}',
+};
+
 function FieldsBuilder({ fields, setFields }: Json) {
     const [pluginTypes, setPluginTypes] = useState<Json[]>([]);
+    const [open, setOpen] = useState<number | null>(null);
     useEffect(() => { loadComposition().then((c) => setPluginTypes(c.fieldTypes || [])); }, []);
     const update = (i: number, patch: Json) => {
         const next = [...fields]; next[i] = { ...next[i], ...patch }; setFields(next);
@@ -1226,53 +1270,99 @@ function FieldsBuilder({ fields, setFields }: Json) {
         const j = i + dir;
         if (j < 0 || j >= next.length) return;
         [next[i], next[j]] = [next[j], next[i]];
-        setFields(next);
+        setFields(next); setOpen(j);
     };
-    return <div className="space-y-2">
-        {fields.map((f: Json, i: number) => (
-            <div key={i} className="rounded-lg border border-border p-3 ">
-                <div className="flex flex-wrap items-center gap-2">
-                    <TextInput className="max-w-36" value={f.key} placeholder="key"
-                        onChange={(e) => update(i, { key: e.target.value })} />
-                    <TextInput className="max-w-36" value={f.label} placeholder="标签"
-                        onChange={(e) => update(i, { label: e.target.value })} />
-                    <SelectBox ariaLabel="字段类型" className="max-w-36" value={f.type}
-                        onChange={(v: string) => update(i, { type: v })}
-                        options={[...FIELD_TYPES.map((t) => ({ value: t, label: t })),
-                            ...pluginTypes.map((t: Json) => ({ value: t.key, label: `${t.label}（插件）` }))]} />
-                    <label className="flex items-center gap-1 text-sm"><Check ariaLabel="必填" checked={!!f.required} onChange={(checked: boolean) => update(i, { required: checked })} />必填</label>
-                    <label className="flex items-center gap-1 text-sm"><Check ariaLabel="AI 可写" checked={f.aiWritable !== false} onChange={(checked: boolean) => update(i, { aiWritable: checked })} />AI 可写</label>
-                    <label className="flex items-center gap-1 text-sm"><Check ariaLabel="唯一" checked={!!f.unique} onChange={(checked: boolean) => update(i, { unique: checked })} />唯一</label>
-                    <span className="ml-auto flex gap-1">
-                        <Btn onClick={() => move(i, -1)}>↑</Btn>
-                        <Btn onClick={() => move(i, 1)}>↓</Btn>
-                        <Btn variant="danger" onClick={() => setFields(fields.filter((_: Json, j: number) => j !== i))}>删</Btn>
-                    </span>
+    const typeLabel = (t: string) => FIELD_TYPE_LABEL[t]
+        || pluginTypes.find((x: Json) => x.key === t)?.label || t;
+    return <div>
+        <div className="overflow-hidden rounded-xl border bg-card shadow-sm">
+            {fields.length === 0 && <div className="px-4 py-12 text-center text-sm text-muted-foreground">
+                还没有字段，点下方「添加字段」开始建模</div>}
+            {fields.map((f: Json, i: number) => (
+                <div key={i} className={i > 0 ? 'border-t' : ''}>
+                    <button type="button" aria-expanded={open === i}
+                        onClick={() => setOpen(open === i ? null : i)}
+                        className="flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-muted/40">
+                        <span className="flex size-8 shrink-0 items-center justify-center rounded-lg border bg-muted/40 text-sm text-muted-foreground">
+                            {FIELD_TYPE_GLYPH[f.type] || 'T'}</span>
+                        <span className="min-w-0 flex-1">
+                            <span className="flex flex-wrap items-center gap-2">
+                                <span className="font-medium">{f.label || f.key}</span>
+                                <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">{f.key}</code>
+                                {f.required && <span className={badge}>必填</span>}
+                                {f.unique && <span className={badge}>唯一</span>}
+                                {f.aiWritable === false && <span className={badge}>AI 不可写</span>}
+                                {f.type === 'reference' && (f.constraints?.targets || []).length > 0 &&
+                                    <span className="text-xs text-muted-foreground">→ {(f.constraints.targets).join(', ')}</span>}
+                                {f.type === 'object' && f.constraints?.componentRef &&
+                                    <span className="text-xs text-muted-foreground">→ {f.constraints.componentRef}</span>}
+                            </span>
+                            {f.instruction && open !== i &&
+                                <span className="mt-0.5 block truncate text-xs text-muted-foreground">{f.instruction}</span>}
+                        </span>
+                        <span className="shrink-0 text-sm text-muted-foreground">{typeLabel(f.type)}</span>
+                        <span className={`shrink-0 text-muted-foreground transition-transform ${open === i ? 'rotate-180' : ''}`}>▾</span>
+                    </button>
+                    {open === i && <div className="space-y-3 border-t bg-muted/20 px-4 py-4">
+                        <div className="flex flex-wrap items-center gap-2">
+                            <div><label className={label}>Key</label>
+                                <TextInput className="max-w-40 font-mono" value={f.key} placeholder="key"
+                                    onChange={(e) => update(i, { key: e.target.value })} /></div>
+                            <div><label className={label}>标签</label>
+                                <TextInput className="max-w-40" value={f.label} placeholder="标签"
+                                    onChange={(e) => update(i, { label: e.target.value })} /></div>
+                            <div><label className={label}>类型</label>
+                                <SelectBox ariaLabel="字段类型" className="max-w-40" value={f.type}
+                                    onChange={(v: string) => update(i, { type: v })}
+                                    options={[...FIELD_TYPES.map((t) => ({ value: t, label: `${FIELD_TYPE_LABEL[t]} ${t}` })),
+                                        ...pluginTypes.map((t: Json) => ({ value: t.key, label: `${t.label}（插件）` }))]} /></div>
+                            <span className="ml-auto flex gap-1 self-end">
+                                <Btn aria-label="上移字段" onClick={() => move(i, -1)}>↑</Btn>
+                                <Btn aria-label="下移字段" onClick={() => move(i, 1)}>↓</Btn>
+                                <Btn variant="danger" onClick={() => {
+                                    setFields(fields.filter((_: Json, j: number) => j !== i)); setOpen(null);
+                                }}>删除字段</Btn>
+                            </span>
+                        </div>
+                        <div className="flex flex-wrap gap-5 text-sm">
+                            <label className="flex items-center gap-1.5"><Check ariaLabel="必填" checked={!!f.required} onChange={(checked: boolean) => update(i, { required: checked })} />必填</label>
+                            <label className="flex items-center gap-1.5"><Check ariaLabel="唯一" checked={!!f.unique} onChange={(checked: boolean) => update(i, { unique: checked })} />唯一</label>
+                            <label className="flex items-center gap-1.5"><Check ariaLabel="AI 可写" checked={f.aiWritable !== false} onChange={(checked: boolean) => update(i, { aiWritable: checked })} />AI 可写</label>
+                        </div>
+                        <div><label className={label}>AI instruction（给 agent 的填写指引）</label>
+                            <TextInput value={f.instruction || ''} placeholder="例如：产品标题，含型号，不超过 60 字"
+                                onChange={(e) => update(i, { instruction: e.target.value })} /></div>
+                        {f.type === 'select' && <div><label className={label}>选项（逗号分隔）</label>
+                            <TextInput
+                                value={(f.constraints?.options || []).map((o: Json) => o.value).join(',')}
+                                placeholder="选项（逗号分隔）"
+                                onChange={(e) => update(i, { constraints: { ...f.constraints,
+                                    options: e.target.value.split(',').filter(Boolean).map((v: string) => ({ value: v.trim(), label: v.trim(), instruction: '' })) } })} /></div>}
+                        {f.type === 'object' && <div><label className={label}>组件 slug</label>
+                            <TextInput
+                                value={f.constraints?.componentRef || ''} placeholder="组件 slug（如 seo）"
+                                onChange={(e) => update(i, { constraints: { ...f.constraints, componentRef: e.target.value } })} /></div>}
+                        {f.type === 'reference' && <div><label className={label}>引用目标类型（逗号分隔）</label>
+                            <TextInput
+                                value={(f.constraints?.targets || []).join(',')} placeholder="引用目标类型（逗号分隔）"
+                                onChange={(e) => update(i, { constraints: { ...f.constraints,
+                                    targets: e.target.value.split(',').map((x: string) => x.trim()).filter(Boolean) } })} /></div>}
+                    </div>}
                 </div>
-                <TextInput className="mt-2" value={f.instruction || ''} placeholder="AI instruction（给 agent 的填写指引）"
-                    onChange={(e) => update(i, { instruction: e.target.value })} />
-                {f.type === 'select' && <TextInput className="mt-2"
-                    value={(f.constraints?.options || []).map((o: Json) => o.value).join(',')}
-                    placeholder="选项（逗号分隔）"
-                    onChange={(e) => update(i, { constraints: { ...f.constraints,
-                        options: e.target.value.split(',').filter(Boolean).map((v: string) => ({ value: v.trim(), label: v.trim(), instruction: '' })) } })} />}
-                {f.type === 'object' && <TextInput className="mt-2"
-                    value={f.constraints?.componentRef || ''} placeholder="组件 slug（如 seo）"
-                    onChange={(e) => update(i, { constraints: { ...f.constraints, componentRef: e.target.value } })} />}
-                {f.type === 'reference' && <TextInput className="mt-2"
-                    value={(f.constraints?.targets || []).join(',')} placeholder="引用目标类型（逗号分隔）"
-                    onChange={(e) => update(i, { constraints: { ...f.constraints,
-                        targets: e.target.value.split(',').map((s: string) => s.trim()).filter(Boolean) } })} />}
-            </div>
-        ))}
-        <Btn onClick={() => setFields([...fields,
-            { key: `field_${fields.length + 1}`, label: '新字段', type: 'string', required: false,
-              instruction: '', aiWritable: true, constraints: {} }])}>+ 添加字段</Btn>
+            ))}
+        </div>
+        <button type="button" onClick={() => {
+            setFields([...fields, { key: `field_${fields.length + 1}`, label: '新字段', type: 'string',
+                required: false, instruction: '', aiWritable: true, constraints: {} }]);
+            setOpen(fields.length);
+        }} className="mt-3 flex w-full items-center justify-center rounded-xl border border-dashed px-4 py-3 text-sm font-medium text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground">
+            + 添加字段</button>
     </div>;
 }
 
 function SchemaStudio({ schema, reload, notify }: Json) {
     const [tab, setTab] = useState<'models' | 'components'>('models');
+    const [sub, setSub] = useState<'fields' | 'settings' | 'ai'>('fields');
     const [editing, setEditing] = useState<Json>(null);
     const isComponent = tab === 'components';
     const items = isComponent ? (schema?.components || []) : (schema?.postTypes || []);
@@ -1284,15 +1374,18 @@ function SchemaStudio({ schema, reload, notify }: Json) {
             notify('模型已保存'); setEditing(null); reload();
         } catch (e: Json) { notify(e.message); }
     };
+    const pick = (it: Json) => { setEditing({ ...it }); setSub('fields'); };
+    const fieldCount = editing?.fields?.length || 0;
+    const missingInstruction = (editing?.fields || []).filter((f: Json) => !f.instruction).length;
     return <div className="space-y-4">
         <div className="flex items-center justify-between">
-            <h1 className="text-[26px] font-semibold tracking-tight">Schema Studio</h1>
-            <Btn variant="primary" onClick={() => setEditing(isComponent
+            <h1 className="text-[26px] font-semibold tracking-tight">内容模型</h1>
+            <Btn variant="primary" onClick={() => { setSub('fields'); setEditing(isComponent
                 ? { _new: true, slug: '', label: '', instruction: '', fields: [] }
                 : { _new: true, slug: '', singularName: '', pluralName: '', kind: 'collection',
                     instruction: '', displayField: 'title', slugSourceField: 'title', urlTemplate: '',
                     capabilities: { draft: true, publish: true, schedule: true, delete: true, localize: true },
-                    fields: [{ key: 'title', label: '标题', type: 'string', required: true, instruction: '', aiWritable: true, constraints: {} }] })}>
+                    fields: [{ key: 'title', label: '标题', type: 'string', required: true, instruction: '', aiWritable: true, constraints: {} }] }); }}>
                 + 新建{isComponent ? '组件' : '模型'}</Btn>
         </div>
         <div className="flex gap-2">
@@ -1302,28 +1395,60 @@ function SchemaStudio({ schema, reload, notify }: Json) {
             {schema?.instructionCoverage && <span className="self-center text-sm text-muted-foreground">
                 instruction 覆盖率 {Math.round(schema.instructionCoverage.ratio * 100)}%</span>}
         </div>
-        <div className="grid gap-4 lg:grid-cols-[280px_1fr]">
-            <div className={`${card} h-fit space-y-1`}>
-                {items.map((it: Json) => <Btn variant="ghost" key={it.slug} onClick={() => setEditing({ ...it })}
-                    className={`block w-full rounded-lg px-3 py-2 text-left text-sm hover:bg-muted  ${editing?.slug === it.slug ? 'bg-muted ' : ''}`}>
-                    {it.pluralName || it.label} <span className="text-xs text-muted-foreground">{it.slug} · {it.kind || 'component'}</span>
-                </Btn>)}
+        <div className="grid items-start gap-4 lg:grid-cols-[280px_1fr]">
+            <div className="overflow-hidden rounded-xl border bg-card shadow-sm">
+                {items.map((it: Json, idx: number) => (
+                    <button type="button" key={it.slug} onClick={() => pick(it)}
+                        className={`flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-muted/40 ${idx > 0 ? 'border-t' : ''} ${editing?.slug === it.slug && !editing?._new ? 'bg-muted/60' : ''}`}>
+                        <span className="min-w-0 flex-1">
+                            <span className="block truncate font-medium">{it.pluralName || it.label}</span>
+                            <span className="block truncate font-mono text-xs text-muted-foreground">{it.slug}</span>
+                        </span>
+                        <span className="shrink-0 text-xs text-muted-foreground">{it.fields?.length || 0} 字段</span>
+                        {!isComponent && <span className={badge}>{it.kind === 'singleton' ? '单例' : '集合'}</span>}
+                    </button>))}
+                {items.length === 0 && <div className="px-4 py-10 text-center text-sm text-muted-foreground">
+                    暂无{isComponent ? '组件' : '模型'}</div>}
             </div>
-            {editing ? <div className={`${card} space-y-4`}>
-                <div className="grid gap-3 md:grid-cols-3">
+            {editing ? <div className="space-y-4">
+                <div className="flex flex-wrap items-center gap-3">
+                    <h2 className="text-xl font-semibold tracking-tight">
+                        {editing.pluralName || editing.label || (editing._new ? '新建模型' : editing.slug)}</h2>
+                    {editing.slug && <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">{editing.slug}</code>}
+                    {editing._new && <span className={badge}>未保存</span>}
+                    <span className="ml-auto flex gap-2">
+                        {!editing._new && <Btn variant="danger" onClick={async () => {
+                            if (!confirm('删除该模型？条目不会自动删除')) return;
+                            await api(`${apiBase}/${isComponent ? 'components' : 'post-types'}/${editing.slug}`, { method: 'DELETE' });
+                            setEditing(null); reload(); notify('已删除');
+                        }}>删除</Btn>}
+                        <Btn variant="primary" onClick={save}>保存模型</Btn>
+                    </span>
+                </div>
+                <div className="flex gap-5 border-b" role="tablist" aria-label="模型编辑">
+                    {([['fields', `字段 ${fieldCount}`], ['settings', '设置'], ['ai', 'AI 指引']] as const).map(([v, t]) => (
+                        <button key={v} type="button" role="tab" aria-selected={sub === v}
+                            onClick={() => setSub(v)}
+                            className={`-mb-px border-b-2 px-0.5 pb-2 text-sm font-medium transition-colors ${sub === v
+                                ? 'border-foreground text-foreground'
+                                : 'border-transparent text-muted-foreground hover:text-foreground'}`}>{t}</button>))}
+                </div>
+                {sub === 'fields' && <FieldsBuilder fields={editing.fields || []}
+                    setFields={(fields: Json) => setEditing({ ...editing, fields })} />}
+                {sub === 'settings' && <div className={`${card} grid gap-3 md:grid-cols-3`}>
                     <div><label className={label}>Slug</label>
-                        <TextInput  value={editing.slug} disabled={!editing._new}
+                        <TextInput className="font-mono" value={editing.slug} disabled={!editing._new}
                             onChange={(e) => setEditing({ ...editing, slug: e.target.value })} /></div>
                     {isComponent
                         ? <div><label className={label}>标签</label>
-                            <TextInput  value={editing.label}
+                            <TextInput value={editing.label}
                                 onChange={(e) => setEditing({ ...editing, label: e.target.value })} /></div>
                         : <>
                             <div><label className={label}>单数名</label>
-                                <TextInput  value={editing.singularName}
+                                <TextInput value={editing.singularName}
                                     onChange={(e) => setEditing({ ...editing, singularName: e.target.value })} /></div>
                             <div><label className={label}>复数名</label>
-                                <TextInput  value={editing.pluralName}
+                                <TextInput value={editing.pluralName}
                                     onChange={(e) => setEditing({ ...editing, pluralName: e.target.value })} /></div>
                             <div><label className={label}>类型</label>
                                 <SelectBox ariaLabel="模型类型" value={editing.kind}
@@ -1331,28 +1456,27 @@ function SchemaStudio({ schema, reload, notify }: Json) {
                                     options={[{ value: 'collection', label: 'collection 集合' },
                                               { value: 'singleton', label: 'singleton 单例' }]} /></div>
                             <div><label className={label}>URL 模板</label>
-                                <TextInput  value={editing.urlTemplate || ''} placeholder="/blog/{slug}"
+                                <TextInput value={editing.urlTemplate || ''} placeholder="/blog/{slug}"
                                     onChange={(e) => setEditing({ ...editing, urlTemplate: e.target.value })} /></div>
                             <div><label className={label}>显示字段</label>
-                                <TextInput  value={editing.displayField || ''}
+                                <TextInput value={editing.displayField || ''}
                                     onChange={(e) => setEditing({ ...editing, displayField: e.target.value })} /></div>
                         </>}
-                </div>
-                <div><label className={label}>Instruction（给 AI 的模型说明）</label>
-                    <TextArea rows={2} value={editing.instruction || ''}
-                        onChange={(e) => setEditing({ ...editing, instruction: e.target.value })} /></div>
-                <div><label className={label}>字段</label>
-                    <FieldsBuilder fields={editing.fields || []}
-                        setFields={(fields: Json) => setEditing({ ...editing, fields })} /></div>
-                <div className="flex gap-2">
-                    <Btn variant="primary" onClick={save}>保存模型</Btn>
-                    {!editing._new && <Btn variant="danger" onClick={async () => {
-                        if (!confirm('删除该模型？条目不会自动删除')) return;
-                        await api(`${apiBase}/${isComponent ? 'components' : 'post-types'}/${editing.slug}`, { method: 'DELETE' });
-                        setEditing(null); reload(); notify('已删除');
-                    }}>删除</Btn>}
-                </div>
-            </div> : <div className={`${card} text-muted-foreground`}>左侧选择模型编辑，或新建。</div>}
+                </div>}
+                {sub === 'ai' && <div className={`${card} space-y-3`}>
+                    <div><label className={label}>Instruction（给 AI 的模型说明）</label>
+                        <TextArea rows={3} value={editing.instruction || ''}
+                            placeholder="这个模型装什么、写作口径、禁用词…AI / MCP 写入时会读到"
+                            onChange={(e) => setEditing({ ...editing, instruction: e.target.value })} /></div>
+                    <p className="text-sm text-muted-foreground">
+                        {fieldCount === 0 ? '暂无字段。'
+                            : missingInstruction === 0
+                                ? `全部 ${fieldCount} 个字段都有 instruction，AI 写入时指引完整。`
+                                : `${fieldCount} 个字段中 ${missingInstruction} 个还没有 instruction——在「字段」页展开对应字段补上，AI 生成质量会明显更好。`}
+                    </p>
+                </div>}
+            </div> : <div className="rounded-xl border bg-card px-4 py-16 text-center text-muted-foreground shadow-sm">
+                左侧选择模型编辑，或新建。</div>}
         </div>
     </div>;
 }
@@ -1369,22 +1493,33 @@ function Team({ notify }: Json) {
     }, []);
     useEffect(() => { load().catch((e) => notify(e.message)); }, [load]);
     return <div className="space-y-4">
-        <h1 className="text-[26px] font-semibold tracking-tight">团队</h1>
+        <div>
+            <h1 className="text-[26px] font-semibold tracking-tight">团队
+                <Badge variant="secondary" className="ml-2 align-middle">{users.length} 名成员</Badge></h1>
+            <p className="mt-1 text-sm text-muted-foreground">
+                角色决定权限：owner 全部 · admin 管理 · editor 编辑发布 · writer 写草稿 · viewer 只读</p>
+        </div>
         <div className="overflow-auto rounded-xl border bg-card text-card-foreground shadow-sm">
             <table className="w-full text-sm"><thead><tr className="border-b text-left ">
                 <th className="p-3">成员</th><th className="p-3">角色</th><th className="p-3">状态</th>
                 <th className="p-3">加入</th><th className="p-3">操作</th></tr></thead>
                 <tbody>{users.map((u) => <tr key={u.id} className="border-b last:border-0 ">
-                    <td className="p-3"><div className="font-medium">{u.displayName || u.email}</div>
-                        <div className="text-xs text-muted-foreground">{u.email}</div></td>
+                    <td className="p-3"><div className="flex items-center gap-2.5">
+                        <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-primary/10 text-xs font-semibold uppercase text-primary">
+                            {String(u.displayName || u.email || '?').slice(0, 2)}</span>
+                        <div><div className="font-medium">{u.displayName || u.email}</div>
+                        <div className="text-xs text-muted-foreground">{u.email}</div></div></div></td>
                     <td className="p-3"><SelectBox ariaLabel="用户角色" value={u.role}
                         onChange={async (v: string) => {
                             await api(`/admin-api/v1/users/${u.id}/role`, { method: 'PATCH', body: { role: v } });
                             notify('角色已更新'); load();
                         }}
                         options={['owner', 'admin', 'editor', 'writer', 'viewer'].map((r) => ({ value: r, label: r }))} /></td>
-                    <td className="p-3">{u.status}</td>
-                    <td className="p-3 text-muted-foreground">{fmtTime(u.createdAt)}</td>
+                    <td className="p-3">{u.status === 'active'
+                        ? <span className="inline-flex items-center gap-1.5 text-sm">
+                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />活跃</span>
+                        : <Badge variant="secondary">{u.status}</Badge>}</td>
+                    <td className="p-3 text-muted-foreground" title={fmtTime(u.createdAt)}>{relTime(u.createdAt)}</td>
                     <td className="p-3"><div className="flex gap-1">
                         <Btn onClick={async () => {
                             await api(`/admin-api/v1/users/${u.id}/revoke-sessions`, { method: 'POST', body: {} });
@@ -1436,7 +1571,13 @@ function ApiKeys({ notify, agentMode }: Json) {
     }, []);
     useEffect(() => { load().catch((e) => notify(e.message)); }, [load]);
     return <div className="space-y-4">
-        <h1 className="text-[26px] font-semibold tracking-tight">{agentMode ? 'AI Agents' : 'API Keys'}</h1>
+        <div>
+            <h1 className="text-[26px] font-semibold tracking-tight">{agentMode ? 'AI Agents' : 'API Keys'}
+                <Badge variant="secondary" className="ml-2 align-middle">{keys.length} 个 Key</Badge></h1>
+            <p className="mt-1 text-sm text-muted-foreground">
+                {agentMode ? '给 AI Agent 发受限 Key：写草稿或可发布，配合变更审核与写入熔断。'
+                    : '给外部系统发受限 Key：预设决定权限范围，带速率与日配额。'}</p>
+        </div>
         {agentMode && site && <div className={card}>
             <div className="flex items-center justify-between">
                 <div><div className="font-semibold">Agent 写入熔断</div>
@@ -1587,8 +1728,42 @@ function Operations({ notify }: Json) {
     return <div className="space-y-4">
         <h1 className="text-[26px] font-semibold tracking-tight">运维</h1>
         <TabsBar ariaLabel="运维分区" value={tab} onChange={setTab}
-            items={[['webhooks', 'Webhooks'], ['redirects', '重定向'], ['audit', '审计日志']]
+            items={[['webhooks', 'Webhooks'], ['redirects', '重定向'], ['audit', '审计日志'], ['backup', '备份恢复']]
                 .map(([v, t]) => ({ value: v, label: t }))} />
+        {tab === 'backup' && <div className={`${card} space-y-4`}>
+            <div>
+                <h2 className="font-semibold">全站备份</h2>
+                <p className="mt-1 text-sm text-muted-foreground">
+                    导出内容、用户、设置、插件与表单等全部数据为一个 JSON 文件。
+                    媒体文件本体不在内（磁盘/S3 目录需单独同步）。
+                    备份含密码哈希与 AI 密钥，请妥善保管。</p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+                <Btn variant="primary" onClick={async () => {
+                    const d = await api('/admin-api/v1/backup');
+                    const blob = new Blob([JSON.stringify(d)], { type: 'application/json' });
+                    const a = document.createElement('a');
+                    a.href = URL.createObjectURL(blob);
+                    a.download = `lumen-cms-backup-${new Date().toISOString().slice(0, 10)}.json`;
+                    a.click(); notify('备份已下载');
+                }}>下载备份</Btn>
+                <label className="inline-flex cursor-pointer items-center rounded-md border px-3.5 py-2 text-sm font-medium hover:bg-muted">
+                    从备份恢复
+                    <input type="file" accept="application/json" className="hidden"
+                        onChange={async (e) => {
+                            const f = e.target.files?.[0];
+                            if (!f) return;
+                            if (!confirm('恢复将覆盖当前全部数据，确定继续？')) return;
+                            try {
+                                const backup = JSON.parse(await f.text());
+                                const r = await api('/admin-api/v1/backup/restore',
+                                    { method: 'POST', body: backup });
+                                notify(r.note || '已恢复');
+                            } catch (err: Json) { notify(err.message); }
+                        }} />
+                </label>
+            </div>
+        </div>}
         {tab === 'webhooks' && <>
             <div className={card}>
                 <h2 className="mb-3 font-semibold">新建 Webhook</h2>
@@ -3190,6 +3365,8 @@ const bufToB64url = (buf: ArrayBuffer) => {
 function AuthGate({ onDone, notify }: Json) {
     const [setupRequired, setSetupRequired] = useState<boolean | null>(null);
     const [form, setForm] = useState({ email: '', password: '', displayName: '', setupToken: '' });
+    const [setupStep, setSetupStep] = useState(1);
+    const [siteForm, setSiteForm] = useState({ name: '', locale: 'zh-CN', theme: 'trade-basic' });
     const [mode, setMode] = useState('login');
     const [mfaToken, setMfaToken] = useState('');
     const [mfaCode, setMfaCode] = useState('');
@@ -3202,7 +3379,7 @@ function AuthGate({ onDone, notify }: Json) {
             api('/admin-api/v1/auth/oidc/callback', { method: 'POST',
                 body: { code: params.get('code'), state: params.get('state') } })
                 .then((r) => {
-                    localStorage.setItem('cms-token', r.token);
+                    localStorage.removeItem('cms-token'); // 会话已由 HttpOnly Cookie 承载
                     history.replaceState(null, '', location.pathname);
                     onDone(r.user);
                 })
@@ -3228,7 +3405,7 @@ function AuthGate({ onDone, notify }: Json) {
                     signature: bufToB64url(cred.response.signature),
                 } },
             } });
-            localStorage.setItem('cms-token', r.token);
+            localStorage.removeItem('cms-token'); // 会话已由 HttpOnly Cookie 承载
             onDone(r.user);
         } catch (e: Json) { notify(e.message || 'Passkey 登录取消'); }
     };
@@ -3253,13 +3430,26 @@ function AuthGate({ onDone, notify }: Json) {
             if (mode === 'mfa') {
                 const r = await api('/admin-api/v1/auth/mfa', { method: 'POST',
                     body: { mfaToken, code: mfaCode } });
-                localStorage.setItem('cms-token', r.token);
+                localStorage.removeItem('cms-token'); // 会话已由 HttpOnly Cookie 承载
                 onDone(r.user); return;
             }
             const path = setupRequired ? '/admin-api/v1/auth/setup' : '/admin-api/v1/auth/login';
             const r = await api(path, { method: 'POST', body: form });
             if (r.mfaRequired) { setMfaToken(r.mfaToken); setMode('mfa'); return; }
-            localStorage.setItem('cms-token', r.token);
+            localStorage.removeItem('cms-token'); // 会话已由 HttpOnly Cookie 承载
+            if (setupRequired) {
+                // 安装向导第二步：站点名 / 默认语言 / 主题
+                try {
+                    const site = await api(apiBase);
+                    await api(apiBase, { method: 'PATCH', body: {
+                        ...site, name: siteForm.name || site.name,
+                        defaultLocale: siteForm.locale,
+                        locales: Array.from(new Set([siteForm.locale, 'en', 'zh-CN'])),
+                    } });
+                    await api('/admin-api/v1/theme', { method: 'PUT',
+                        body: { active: siteForm.theme } });
+                } catch { /* 向导设置失败不阻塞进入后台 */ }
+            }
             onDone(r.user);
         } catch (e: Json) { notify(e.message); }
     };
@@ -3272,7 +3462,7 @@ function AuthGate({ onDone, notify }: Json) {
                 </div>
                 <div>
                     <h1 className="text-xl font-semibold tracking-tight">Lumen CMS</h1>
-                    <p className="mt-1 text-sm text-muted-foreground">{setupRequired ? '首次运行：创建 Owner 账号' : '登录后台继续'}</p>
+                    <p className="mt-1 text-sm text-muted-foreground">{setupRequired ? `首次运行向导 · 第 ${setupStep} / 2 步` : '登录后台继续'}</p>
                 </div>
             </div>
             {mode === 'mfa' ? <>
@@ -3280,21 +3470,43 @@ function AuthGate({ onDone, notify }: Json) {
                 <TextInput placeholder="6 位验证码" value={mfaCode} autoFocus
                     onChange={(e) => setMfaCode(e.target.value)} />
             </> : <>
+            {(!setupRequired || setupStep === 1) && <>
             <TextInput  placeholder="邮箱" value={form.email}
                 onChange={(e) => setForm({ ...form, email: e.target.value })} />
             {mode !== 'forgot' && <TextInput type="password"  placeholder="密码（≥8 位）" value={form.password}
                 onChange={(e) => setForm({ ...form, password: e.target.value })} />}
-            {setupRequired && <>
+            </>}
+            {setupRequired && setupStep === 1 && <>
                 <TextInput  placeholder="显示名" value={form.displayName}
                     onChange={(e) => setForm({ ...form, displayName: e.target.value })} />
                 <TextInput  placeholder="Setup Token（若服务端设置了 CMS_SETUP_TOKEN）" value={form.setupToken}
                     onChange={(e) => setForm({ ...form, setupToken: e.target.value })} />
             </>}
+            {setupRequired && setupStep === 2 && <>
+                <TextInput placeholder="站点名称" value={siteForm.name} autoFocus
+                    onChange={(e) => setSiteForm({ ...siteForm, name: e.target.value })} />
+                <SelectBox ariaLabel="默认语言" value={siteForm.locale}
+                    onChange={(v: string) => setSiteForm({ ...siteForm, locale: v })}
+                    options={[{ value: 'zh-CN', label: '简体中文' }, { value: 'en', label: 'English' }]} />
+                <SelectBox ariaLabel="主题" value={siteForm.theme}
+                    onChange={(v: string) => setSiteForm({ ...siteForm, theme: v })}
+                    options={[{ value: 'trade-basic', label: '通用站主题' },
+                        { value: 'blog-essay', label: '博客主题' }]} />
+            </>}
             {mode === 'reset' && <TextInput  placeholder="重置 token" value={form.setupToken}
                 onChange={(e) => setForm({ ...form, setupToken: e.target.value })} />}
             </>}
-            <Btn variant="primary" className="w-full" onClick={submit}>
-                {setupRequired ? '创建 Owner 并进入' : mode === 'mfa' ? '验证并登录' : mode === 'forgot' ? '发送重置' : mode === 'reset' ? '重置密码' : '登录'}</Btn>
+            {setupRequired && setupStep === 1
+                ? <Btn variant="primary" className="w-full" onClick={() => {
+                    if (!form.email.includes('@') || form.password.length < 8) {
+                        notify('请填写有效邮箱与 ≥8 位密码'); return;
+                    }
+                    setSetupStep(2);
+                }}>下一步：站点设置</Btn>
+                : <Btn variant="primary" className="w-full" onClick={submit}>
+                    {setupRequired ? '完成安装并进入后台' : mode === 'mfa' ? '验证并登录' : mode === 'forgot' ? '发送重置' : mode === 'reset' ? '重置密码' : '登录'}</Btn>}
+            {setupRequired && setupStep === 2 &&
+                <Btn variant="ghost" className="w-full" onClick={() => setSetupStep(1)}>返回上一步</Btn>}
             {!setupRequired && mode === 'login' && <div className="space-y-2">
                 <Btn className="w-full" onClick={passkeyLogin}>使用 Passkey 登录</Btn>
                 {methods.oidc && <Btn className="w-full" onClick={oidcLogin}>使用 OIDC 单点登录</Btn>}
